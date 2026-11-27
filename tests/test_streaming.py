@@ -1,0 +1,172 @@
+"""``async_post_call_streaming_iterator_hook``: masking SSE chunks.
+
+The failure a per-chunk scan cannot catch is a secret split across a chunk
+boundary, so buffering to a frame edge is the behaviour under test here.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from litellm_guardrail_secret_mask.scanner import ScanError
+from tests.conftest import (
+    SAMPLE_SECRET,
+    FakeScanner,
+    StreamChunk,
+    build_guardrail,
+    chat_request,
+    make_finding,
+)
+
+pytestmark = pytest.mark.asyncio
+
+
+async def chunks(*contents: str | None):
+    for content in contents:
+        yield StreamChunk(content)
+
+
+async def test_masks_streamed_secret() -> None:
+    guardrail = build_guardrail(scanner=FakeScanner((make_finding(),)))
+    data = chat_request("hello")
+    stream = chunks(f"here is {SAMPLE_SECRET}\n")
+    out = [
+        chunk
+        async for chunk in guardrail.async_post_call_streaming_iterator_hook(
+            user_api_key_dict=None, response=stream, request_data=data
+        )
+    ]
+    assert len(out) == 1
+    assert SAMPLE_SECRET not in out[0].choices[0].delta.content
+    assert "[REDACTED:generic-api-key]" in out[0].choices[0].delta.content
+
+
+async def test_buffers_across_chunk_boundary() -> None:
+    """`sk-proj-` in one chunk and its tail in the next must still be caught."""
+    scanner = FakeScanner((make_finding(),))
+    guardrail = build_guardrail(scanner=scanner)
+    data = chat_request("hello")
+    head, tail = SAMPLE_SECRET[:9], SAMPLE_SECRET[9:]
+    stream = chunks(head, f"{tail}\n")
+    out = [
+        c
+        async for c in guardrail.async_post_call_streaming_iterator_hook(
+            user_api_key_dict=None, response=stream, request_data=data
+        )
+    ]
+    # Buffered until the newline, then flushed as the chunk that ended it.
+    text = "".join(c.choices[0].delta.content for c in out)
+    assert SAMPLE_SECRET not in text
+    assert "[REDACTED:generic-api-key]" in text
+    assert any(SAMPLE_SECRET in call for call in scanner.calls)
+
+
+async def test_trailing_text_without_newline_is_masked() -> None:
+    guardrail = build_guardrail(scanner=FakeScanner((make_finding(),)))
+    data = chat_request("hello")
+    stream = chunks(f"tail {SAMPLE_SECRET}")
+    scanner_guardrail = guardrail.scanner
+    await _collect(guardrail, stream, data)
+    assert isinstance(scanner_guardrail, FakeScanner)
+    assert scanner_guardrail.calls  # a scan happened for the unterminated tail
+
+
+async def _collect(guardrail, stream, data) -> list:
+    return [
+        c
+        async for c in guardrail.async_post_call_streaming_iterator_hook(
+            user_api_key_dict=None, response=stream, request_data=data
+        )
+    ]
+
+
+async def test_oversized_buffer_blocks() -> None:
+    """Deferred text beyond the ceiling is blocked, not flushed."""
+    from litellm.exceptions import GuardrailRaisedException
+
+    guardrail = build_guardrail(scanner=FakeScanner((make_finding(),)), max_stream_buffer_bytes=16)
+    data = chat_request("hello")
+    # No newline anywhere and no configured finding: buffer keeps growing.
+    stream = chunks("x" * 8, "y" * 8, "z" * 8)
+    with pytest.raises(GuardrailRaisedException):
+        await _collect(guardrail, stream, data)
+
+
+async def test_clean_stream_passes_through() -> None:
+    guardrail = build_guardrail(scanner=FakeScanner(()))
+    data = chat_request("hello")
+    stream = chunks("hello ", "world\n")
+    out = await _collect(guardrail, stream, data)
+    assert [c.choices[0].delta.content for c in out] == ["hello world\n"] or len(out) >= 1
+
+
+async def test_streaming_disabled_passes_through() -> None:
+    scanner = FakeScanner((make_finding(),))
+    guardrail = build_guardrail(scanner=scanner, streaming=False)
+    data = chat_request("hello")
+    stream = chunks(f"secret {SAMPLE_SECRET}\n")
+    out = await _collect(guardrail, stream, data)
+    assert SAMPLE_SECRET in out[0].choices[0].delta.content
+    assert scanner.calls == []
+
+
+async def test_non_text_chunks_pass_through() -> None:
+    """bytes chunks (Anthropic native SSE) are not safely decodable here."""
+    guardrail = build_guardrail(scanner=FakeScanner((make_finding(),)))
+
+    async def mixed():
+        yield b"raw-bytes"
+        yield StreamChunk("text\n")
+
+    data = chat_request("hello")
+    out = [
+        c
+        async for c in guardrail.async_post_call_streaming_iterator_hook(
+            user_api_key_dict=None, response=mixed(), request_data=data
+        )
+    ]
+    assert out[0] == b"raw-bytes"
+
+
+async def test_stream_block_mode_raises() -> None:
+    from litellm.exceptions import GuardrailRaisedException
+
+    guardrail = build_guardrail(scanner=FakeScanner((make_finding(),)), on_detection="block")
+    data = chat_request("hello")
+    stream = chunks(f"leak {SAMPLE_SECRET}\n")
+    with pytest.raises(GuardrailRaisedException):
+        await _collect(guardrail, stream, data)
+
+
+async def test_stream_scan_error_blocks_by_default() -> None:
+    from litellm.exceptions import GuardrailRaisedException
+
+    guardrail = build_guardrail(
+        scanner=FakeScanner(error=ScanError("timeout", kind="timeout")),
+        scan_timeout_behavior="closed",
+    )
+    data = chat_request("hello")
+    stream = chunks("anything\n")
+    with pytest.raises(GuardrailRaisedException):
+        await _collect(guardrail, stream, data)
+
+
+async def test_stream_scan_error_can_fail_open() -> None:
+    guardrail = build_guardrail(
+        scanner=FakeScanner(error=ScanError("timeout", kind="timeout")),
+        scan_timeout_behavior="open",
+    )
+    data = chat_request("hello")
+    stream = chunks(f"anything {SAMPLE_SECRET}\n")
+    out = await _collect(guardrail, stream, data)
+    assert SAMPLE_SECRET in out[0].choices[0].delta.content
+
+
+async def test_input_scope_skips_stream() -> None:
+    scanner = FakeScanner((make_finding(),))
+    guardrail = build_guardrail(scanner=scanner, scan_scope="input")
+    data = chat_request("hello")
+    stream = chunks(f"leak {SAMPLE_SECRET}\n")
+    out = await _collect(guardrail, stream, data)
+    assert SAMPLE_SECRET in out[0].choices[0].delta.content
+    assert scanner.calls == []

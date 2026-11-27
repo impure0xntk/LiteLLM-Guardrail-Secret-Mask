@@ -1,0 +1,44 @@
+model_list:
+  - model_name: codex-openrouter
+    litellm_params:
+      model: openrouter/anthropic/claude-sonnet-4.5
+      api_key: os.environ/OPENROUTER_API_KEY
+
+guardrails:
+  - guardrail_name: secret-mask
+    litellm_params:
+      guardrail: litellm_guardrail_secret_mask.SecretMaskGuardrail
+      # Both are required. `post_call` is also what arms the streaming
+      # iterator hook, so listing `pre_call` alone leaves responses unmasked.
+      mode: [pre_call, post_call]
+      # Required. Without `default_on` LiteLLM's should_run_guardrail()
+      # returns False and async_pre_call_hook is never invoked.
+      default_on: true
+
+      # --- Behaviour -------------------------------------------------
+      scan_scope: both            # input | output | both
+      on_detection: mask          # mask | block
+      token_mode: irreversible    # irreversible | reversible
+      deny_rule_ids:
+        - private-key             # never mask a private key, block it
+
+      # --- Scanner ---------------------------------------------------
+      gitleaks_binary: gitleaks   # or an absolute nix-store path
+      # gitleaks_config: /etc/litellm/gitleaks.toml   # None = bundled config
+      gitleaks_timeout_seconds: 5.0
+      scan_timeout_behavior: closed   # closed | open
+      verify_after_mask: true         # re-scan after masking
+      max_scan_bytes: 262144          # 256 KB truncation ceiling
+      min_secret_length: 4
+      cache_findings: true
+
+      # --- Operations ------------------------------------------------
+      streaming: true
+      logging: false
+      audit_log_path: /var/log/litellm/secret-mask.jsonl
+
+      # Optional per-instance targeting; omit to cover every route.
+      # target_models: ["openrouter/*"]
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY

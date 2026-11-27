@@ -1,0 +1,109 @@
+# LiteLLM Guardrail: Secret Mask
+
+A [LiteLLM](https://github.com/BerriAI/litellm) custom guardrail that detects and
+masks secrets in LLM traffic using [gitleaks](https://github.com/gitleaks/gitleaks).
+
+LiteLLM sits at the single point every provider call crosses, so it covers paths a
+client-side hook structurally cannot:
+
+- a key a user pasted straight into a prompt,
+- tool results an MCP server returned,
+- a credential leaked in the model's own response.
+
+## Why not the built-in integration
+
+LiteLLM's `hide-secrets` integration is Enterprise-only: its initializer imports
+from `litellm_enterprise`, which the OSS distribution does not ship. This package
+calls gitleaks directly instead.
+
+## Install
+
+```bash
+pip install litellm-guardrail-secret-mask   # or: nix build
+```
+
+Requires `gitleaks >= 8.30` on `PATH`, or point at it:
+
+- `gitleaks_binary` in the guardrail config,
+- the `GITLEAKS_BINARY` environment variable,
+- the nix-store path recorded at build time.
+
+## Configure
+
+```yaml
+guardrails:
+  - guardrail_name: secret-mask
+    litellm_params:
+      guardrail: litellm_guardrail_secret_mask.SecretMaskGuardrail
+      mode: [pre_call, post_call]
+      default_on: true          # required; without it the hooks never run
+      scan_scope: both          # input | output | both
+      on_detection: mask        # mask | block
+      audit_log_path: /var/log/litellm/secret-mask.jsonl
+      gitleaks_config: /etc/litellm/gitleaks.toml # optional custom TOML config
+```
+
+See [`examples/config.example.yaml`](examples/config.example.yaml) for every option.
+
+## Behaviour
+
+| Setting | Default | Notes |
+|---|---|---|
+| `on_detection` | `mask` | Replace the secret and let the request through. `block` raises 400. |
+| `token_mode` | `irreversible` | `[REDACTED:generic-api-key]`. `reversible` emits `<SECRET_N>` and keeps a per-request map. |
+| `deny_rule_ids` | `[]` | These rules always block, even in `mask` mode. For example `private-key`. |
+| `scan_timeout_behavior` | `closed` | Missing binary, timeout or malformed report blocks rather than forwarding. |
+| `verify_after_mask` | `true` | Re-scans the masked text and blocks if anything survived. |
+| `gitleaks_config` | `null` | Path to a custom gitleaks TOML config file. |
+| `target_models` | `null` | Model names or patterns (e.g., `openrouter/*`) this guardrail applies to. |
+| `min_secret_length` | `4` | Discard findings shorter than this length (near-certain false positives). |
+| `max_scan_bytes` | `262144` | Joined text length ceiling (256 KB) before scanning. |
+| `cache_findings` | `true` | Cache detection results by fingerprint and whole-text digest. |
+| `logging` | `false` | When true, emits an INFO line per request (counts and rule IDs only). |
+
+### Fail closed by default
+
+A guardrail that silently stops working is worse than an outage, so anything that
+makes the verdict untrustworthy blocks the request. Set
+`scan_timeout_behavior: open` to forward instead.
+
+### False positives
+
+Two layers, both anchored so a real credential that merely contains a placeholder
+word is still masked:
+
+- `config/gitleaks.toml` allowlist regexes, which must span the whole candidate,
+- `allowlist.py`, which drops repeated characters and obvious placeholders that
+  TOML cannot anchor on.
+
+## Audit log
+
+One JSON object per line. Contains the rule ID, the gitleaks fingerprint (which
+holds no secret material) and timing — never the secret or its match:
+
+```json
+{"ts":"2026-10-28T14:20:26Z","request_id":"...","direction":"input",
+ "rule_id":"generic-api-key","fingerprint":"...","count":1,"action":"mask","elapsed_ms":34}
+```
+
+In `reversible` mode the token map is plaintext-recoverable, so `audit.py` strips
+`secret_tokens` from metadata before anything else writes it out.
+
+## Scope
+
+This is one layer of defense-in-depth, not a DLP replacement. gitleaks misses
+things. It does not protect secrets already written to transcripts, git history,
+or LiteLLM's own logs.
+
+## Development
+
+```bash
+nix develop          # provides gitleaks, pytest, ruff
+uv sync --all-extras
+pytest               # pass GITLEAKS_BINARY to include the integration tests
+nix flake check
+```
+
+## License
+
+Apache-2.0

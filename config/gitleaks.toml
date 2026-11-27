@@ -1,0 +1,160 @@
+# gitleaks configuration for the LiteLLM secret-mask guardrail.
+#
+# Differences from upstream gitleaks.toml:
+#
+# * No [extend] of the default ruleset: this file must keep working even when
+#   gitleaks ships from the nix store with no reachable default config, so the
+#   rules are declared here.
+# * Every allowlist regex is anchored (^...$). Anchoring means "the whole
+#   candidate is placeholder text". An unanchored pattern would also exclude a
+#   real credential that merely contains the word, which is exactly the
+#   false-negative a masking guardrail cannot afford.
+#
+# Format reference: https://github.com/gitleaks/gitleaks#configuration
+
+title = "litellm-secret-mask"
+
+[allowlist]
+description = "Global placeholder exclusion"
+# Anchored: the entire candidate must be one of these shapes.
+regexes = [
+  '''(?i)^[a-z0-9]*example[_-]?(token|key|secret|password|pwd|value)[a-z0-9]*$''',
+  '''(?i)^[a-z0-9]*dummy[_-]?(token|key|secret|password|pwd|value)[a-z0-9]*$''',
+  '''(?i)^[a-z0-9]*sample[_-]?(token|key|secret|password|pwd|value)[a-z0-9]*$''',
+  '''(?i)^[a-z0-9]*test[_-]?(token|key|secret|password|pwd|value)[a-z0-9]*$''',
+  '''(?i)^(changeme|change_me|placeholder|redacted|todo|fixme)$''',
+  '''(?i)^(my|your|the|our)[-_ ]?(api[-_]?key|token|secret|password)$''',
+  '''^<[^>]+>$''',
+  '''^\$\{[^}]+\}$''',
+  '''^\{\{[^}]+\}\}$''',
+  '''^%[A-Z_]+%$''',
+  '''^[*]+$''',
+  '''^[xX]+$''',
+  '''^[0]+$''',
+]
+# Paths never appear in this guardrail's scan target (always a temp file), so
+# path-based allowlisting is intentionally absent.
+
+[[rules]]
+id = "generic-api-key"
+description = "Detected a Generic API Key"
+regex = '''(?i)(?:api[_-]?key|apikey|access[_-]?key)\s*[:=]\s*["']?([A-Za-z0-9_\-]{16,})["']?'''
+secretGroup = 1
+keywords = ["api_key", "apikey", "api-key", "access_key", "access-key"]
+
+[[rules]]
+id = "generic-secret"
+description = "Detected a Generic Secret"
+regex = '''(?i)(?:secret|client_secret)\s*[:=]\s*["']?([A-Za-z0-9_\-]{16,})["']?'''
+secretGroup = 1
+keywords = ["secret", "client_secret"]
+
+[[rules]]
+id = "generic-token"
+description = "Detected a Generic Token"
+regex = '''(?i)(?:token|auth_token|access_token|bearer)\s*[:=]\s*["']?([A-Za-z0-9_\-]{16,})["']?'''
+secretGroup = 1
+keywords = ["token", "auth_token", "access_token", "bearer"]
+
+[[rules]]
+id = "password-assignment"
+description = "Detected a Password Assignment"
+regex = '''(?i)(?:password|passwd|pwd)\s*[:=]\s*["']?([A-Za-z0-9_\-!@#$%^&*]{8,})["']?'''
+secretGroup = 1
+keywords = ["password", "passwd", "pwd"]
+
+[[rules]]
+id = "openai-api-key"
+description = "Detected an OpenAI API Key"
+regex = '''sk-(?:proj-)?[A-Za-z0-9_\-]{20,}'''
+keywords = ["sk-", "sk-proj-"]
+
+[[rules]]
+id = "anthropic-api-key"
+description = "Detected an Anthropic API Key"
+regex = '''sk-ant-[A-Za-z0-9_\-]{20,}'''
+keywords = ["sk-ant-"]
+
+[[rules]]
+id = "github-pat"
+description = "Detected a GitHub Personal Access Token"
+regex = '''(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}'''
+keywords = ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"]
+
+[[rules]]
+id = "github-fine-grained-pat"
+description = "Detected a GitHub Fine-Grained Personal Access Token"
+regex = '''github_pat_[A-Za-z0-9_]{50,}'''
+keywords = ["github_pat_"]
+
+[[rules]]
+id = "gitlab-pat"
+description = "Detected a GitLab Personal Access Token"
+regex = '''glpat-[A-Za-z0-9_\-]{20,}'''
+keywords = ["glpat-"]
+
+[[rules]]
+id = "aws-access-token"
+description = "Detected an AWS Access Key ID"
+regex = '''(?:A3T[A-Z0-9]|AKIA|ABIA|ACCA|ASIA)[A-Z0-9]{16}'''
+keywords = ["AKIA", "ASIA", "ABIA", "ACCA", "A3T"]
+
+[[rules]]
+id = "slack-bot-token"
+description = "Detected a Slack Bot Token"
+regex = '''xoxb-[A-Za-z0-9\-]{10,}'''
+keywords = ["xoxb-"]
+
+[[rules]]
+id = "slack-user-token"
+description = "Detected a Slack User Token"
+regex = '''xoxp-[A-Za-z0-9\-]{10,}'''
+keywords = ["xoxp-"]
+
+[[rules]]
+id = "sendgrid-api-token"
+description = "Detected a SendGrid API Token"
+regex = '''SG\.[A-Za-z0-9_\-]{22,}\.[A-Za-z0-9_\-]{22,}'''
+keywords = ["sgkey-", "SG."]
+
+[[rules]]
+id = "npm-access-token"
+description = "Detected an npm Access Token"
+regex = '''npm_[A-Za-z0-9]{36,}'''
+keywords = ["npm_"]
+
+[[rules]]
+id = "google-api-key"
+description = "Detected a Google API Key"
+regex = '''AIza[0-9A-Za-z_\-]{35}'''
+keywords = ["AIza"]
+
+[[rules]]
+id = "private-key"
+description = "Detected a Private Key block"
+regex = '''-----BEGIN (?:RSA|DSA|EC|OPENSSH|PGP|ENCRYPTED)? ?PRIVATE KEY(?: BLOCK)?-----'''
+keywords = ["-----BEGIN"]
+
+[[rules]]
+id = "jwt"
+description = "Detected a JSON Web Token"
+regex = '''ey[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}'''
+keywords = ["eyJ", "eyA"]
+
+[[rules]]
+id = "connection-string"
+description = "Detected a database connection string with credentials"
+regex = '''(?i)(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|amqp|redis|mssql|jdbc:[a-z]+)://[^\s:/@]+:[^\s:/@]+@[^\s/]+'''
+keywords = ["postgres://", "mysql://", "mongodb", "amqp://", "redis://", "jdbc:"]
+
+[[rules]]
+id = "basic-auth-header"
+description = "Detected an HTTP Basic Authorization header"
+regex = '''(?i)authorization:\s*Basic\s+[A-Za-z0-9+/]{16,}={0,2}'''
+keywords = ["basic "]
+
+[[rules]]
+id = "bearer-header"
+description = "Detected an HTTP Bearer Authorization header"
+regex = '''(?i)authorization:\s*Bearer\s+[A-Za-z0-9_\-\.]{20,}'''
+keywords = ["bearer"]
