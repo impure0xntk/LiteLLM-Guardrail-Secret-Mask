@@ -13,6 +13,7 @@
   hatchling,
   litellm,
   gitleaks,
+  python,
 }:
 
 buildPythonPackage rec {
