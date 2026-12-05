@@ -5,14 +5,14 @@
   # as the single runtime dependency. Kept here so flake.nix stays a
   # thin composition layer.
   #
-  # gitleaks is a runtime requirement of the guardrail itself, so it is a
+  # betterleaks is a runtime requirement of the guardrail itself, so it is a
   # propagated build input rather than a devShell-only convenience: the
   # consuming litellm environment must be able to resolve the binary.
   lib,
   buildPythonPackage,
   hatchling,
   litellm,
-  gitleaks,
+  betterleaks,
   python,
 }:
 
@@ -30,7 +30,7 @@ buildPythonPackage rec {
 
   propagatedBuildInputs = [
     litellm
-    gitleaks
+    betterleaks
   ];
 
   dontConfigure = true;
@@ -40,17 +40,17 @@ buildPythonPackage rec {
   doCheck = false;
 
   # Record the resolved binary next to the module so a deployment that does not
-  # set GITLEAKS_BINARY still resolves gitleaks from the nix store.
+  # set BETTERLEAKS_BINARY still resolves betterleaks from the nix store.
   postInstall = ''
-    cat > "$out/${python.sitePackages}/litellm_guardrail_secret_mask/_gitleaks_path.py" <<'EOF'
-GITLEAKS_BINARY = "${gitleaks}/bin/gitleaks"
+    cat > "$out/${python.sitePackages}/litellm_guardrail_secret_mask/_betterleaks_path.py" <<'EOF'
+BETTERLEAKS_BINARY = "${betterleaks}/bin/betterleaks"
 EOF
   '';
 
   pythonImportsCheck = [ "litellm_guardrail_secret_mask" ];
 
   meta = {
-    description = "LiteLLM custom guardrail that detects and masks secrets in LLM traffic using gitleaks.";
+    description = "LiteLLM custom guardrail that detects and masks secrets in LLM traffic using betterleaks.";
     homepage = "https://github.com/impure0xntk/LiteLLM-Guardrail-Secret-Mask";
     license = lib.licenses.asl20;
     platforms = lib.platforms.unix;

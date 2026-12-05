@@ -23,9 +23,9 @@ guardrails:
         - private-key             # never mask a private key, block it
 
       # --- Scanner ---------------------------------------------------
-      gitleaks_binary: gitleaks   # or an absolute nix-store path
-      # gitleaks_config: /etc/litellm/gitleaks.toml   # None = bundled config
-      gitleaks_timeout_seconds: 5.0
+      betterleaks_binary: betterleaks   # or an absolute nix-store path
+      # betterleaks_config: /etc/litellm/betterleaks.toml   # None = bundled config
+      betterleaks_timeout_seconds: 5.0
       scan_timeout_behavior: closed   # closed | open
       verify_after_mask: true         # re-scan after masking
       max_scan_bytes: 262144          # 256 KB truncation ceiling

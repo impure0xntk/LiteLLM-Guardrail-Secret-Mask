@@ -1,6 +1,6 @@
 """Main ``SecretMaskGuardrail`` class and its litellm-proxy wiring.
 
-Runs gitleaks over request and response bodies and replaces anything it finds.
+Runs betterleaks over request and response bodies and replaces anything it finds.
 
 Three hooks, mirroring the design's threat model:
 
@@ -37,7 +37,7 @@ from .config import (
     SecretMaskGuardrailConfigModel,
 )
 from .masking import MaskResult, build_mask_plan, mask_text, mask_text_with_plan
-from .scanner import Finding, ScanError, SecretScanner, join_scan_text, resolve_gitleaks_binary
+from .scanner import Finding, ScanError, SecretScanner, join_scan_text, resolve_betterleaks_binary
 
 if TYPE_CHECKING:
     from litellm.types.guardrails import Guardrail, LitellmParams
@@ -247,7 +247,7 @@ def _apply_to_response(response: Any, replacements: Mapping[str, str]) -> None:
 
 
 class SecretMaskGuardrail(CustomGuardrail):
-    """Detect secrets with gitleaks and replace them before they leave."""
+    """Detect secrets with betterleaks and replace them before they leave."""
 
     def __init__(
         self,
@@ -258,9 +258,9 @@ class SecretMaskGuardrail(CustomGuardrail):
         on_detection: str = "mask",
         deny_rule_ids: Sequence[str] | None = None,
         target_models: Sequence[str] | None = None,
-        gitleaks_binary: str = "gitleaks",
-        gitleaks_config: str | None = None,
-        gitleaks_timeout_seconds: float = 5.0,
+        betterleaks_binary: str = "betterleaks",
+        betterleaks_config: str | None = None,
+        betterleaks_timeout_seconds: float = 5.0,
         scan_timeout_behavior: str = "closed",
         verify_after_mask: bool = True,
         max_scan_bytes: int = DEFAULT_MAX_SCAN_BYTES,
@@ -279,9 +279,9 @@ class SecretMaskGuardrail(CustomGuardrail):
         self.on_detection = on_detection if on_detection in {"mask", "block"} else "mask"
         self.deny_rule_ids = tuple(_coerce_str_list(deny_rule_ids))
         self.target_models = list(target_models) if target_models else None
-        self.gitleaks_binary = gitleaks_binary or "gitleaks"
-        self.gitleaks_config = gitleaks_config
-        self.gitleaks_timeout_seconds = _coerce_float(gitleaks_timeout_seconds, default=5.0)
+        self.betterleaks_binary = betterleaks_binary or "betterleaks"
+        self.betterleaks_config = betterleaks_config
+        self.betterleaks_timeout_seconds = _coerce_float(betterleaks_timeout_seconds, default=5.0)
         self.scan_timeout_behavior = (
             scan_timeout_behavior if scan_timeout_behavior in {"open", "closed"} else "closed"
         )
@@ -297,9 +297,9 @@ class SecretMaskGuardrail(CustomGuardrail):
         self.audit = AuditLogger(audit_log_path)
 
         self.scanner = scanner or SecretScanner(
-            binary=self.gitleaks_binary,
-            config_path=self.gitleaks_config,
-            timeout_seconds=self.gitleaks_timeout_seconds,
+            binary=self.betterleaks_binary,
+            config_path=self.betterleaks_config,
+            timeout_seconds=self.betterleaks_timeout_seconds,
             max_scan_bytes=self.max_scan_bytes,
             min_secret_length=self.min_secret_length,
             cache_enabled=self.cache_findings,
@@ -332,14 +332,14 @@ class SecretMaskGuardrail(CustomGuardrail):
     # ------------------------------------------------------------------
 
     async def verify_binary(self) -> str:
-        """Confirm gitleaks runs, raising when it does not.
+        """Confirm betterleaks runs, raising when it does not.
 
         Exposed separately from ``__init__`` because ``__init__`` cannot await.
         ``initialize_guardrail`` calls it so a missing scanner fails at proxy
         boot rather than silently degrading every request later.
         """
         version = await self.scanner.check_binary()
-        logger.info("secret_mask: using gitleaks at %s (%s)", self.scanner.binary, version)
+        logger.info("secret_mask: using betterleaks at %s (%s)", self.scanner.binary, version)
         return version
 
     # ------------------------------------------------------------------
@@ -412,8 +412,8 @@ class SecretMaskGuardrail(CustomGuardrail):
                 elapsed_ms=0.0,
                 request_id=request_id,
             )
-            return False  # gitleaks never ran: presence of secrets is unknown.
-        # gitleaks absent or unable to answer is exactly the state where
+            return False  # betterleaks never ran: presence of secrets is unknown.
+        # betterleaks absent or unable to answer is exactly the state where
         # forwarding turns this guardrail into decoration.
         logger.error("secret_mask: %s scan failed (%s), blocking", direction, error)
         self.audit.write(
@@ -516,7 +516,7 @@ class SecretMaskGuardrail(CustomGuardrail):
     ) -> MaskResult:
         """Scan joined texts once, then build per-text replacements.
 
-        Joining keeps gitleaks to a single spawn per request; positional fields
+        Joining keeps betterleaks to a single spawn per request; positional fields
         are unused so the concatenation loses nothing.
         """
         joined = join_scan_text(texts)
@@ -848,9 +848,9 @@ def initialize_guardrail(
         on_detection=getattr(litellm_params, "on_detection", "mask"),
         deny_rule_ids=getattr(litellm_params, "deny_rule_ids", None),
         target_models=getattr(litellm_params, "target_models", None),
-        gitleaks_binary=getattr(litellm_params, "gitleaks_binary", "gitleaks"),
-        gitleaks_config=getattr(litellm_params, "gitleaks_config", None),
-        gitleaks_timeout_seconds=getattr(litellm_params, "gitleaks_timeout_seconds", 5.0),
+        betterleaks_binary=getattr(litellm_params, "betterleaks_binary", "betterleaks"),
+        betterleaks_config=getattr(litellm_params, "betterleaks_config", None),
+        betterleaks_timeout_seconds=getattr(litellm_params, "betterleaks_timeout_seconds", 5.0),
         scan_timeout_behavior=getattr(litellm_params, "scan_timeout_behavior", "closed"),
         verify_after_mask=getattr(litellm_params, "verify_after_mask", True),
         max_scan_bytes=getattr(litellm_params, "max_scan_bytes", DEFAULT_MAX_SCAN_BYTES),
@@ -896,5 +896,5 @@ __all__ += [
     "SecretScanner",
     "mask_text",
     "redact_metadata",
-    "resolve_gitleaks_binary",
+    "resolve_betterleaks_binary",
 ]

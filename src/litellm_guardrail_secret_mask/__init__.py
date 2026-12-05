@@ -1,4 +1,4 @@
-"""LiteLLM custom guardrail that masks secrets in LLM traffic with gitleaks.
+"""LiteLLM custom guardrail that masks secrets in LLM traffic with betterleaks.
 
 LiteLLM sits at the single point every provider call crosses, so it covers the
 paths a client-side ``PreToolUse`` hook structurally cannot:
@@ -8,7 +8,7 @@ paths a client-side ``PreToolUse`` hook structurally cannot:
 * a leaked credential in the model's own response.
 
 The guardrail ships one class, :class:`SecretMaskGuardrail`, which scans with
-gitleaks (``>=8.30``) and replaces detections before the request leaves the
+betterleaks (``>=8.30``) and replaces detections before the request leaves the
 proxy.
 """
 

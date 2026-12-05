@@ -1,5 +1,5 @@
 {
-  description = "litellm custom guardrail that detects and masks secrets in LLM traffic using gitleaks";
+  description = "litellm custom guardrail that detects and masks secrets in LLM traffic using betterleaks";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
@@ -18,7 +18,9 @@
         packages.default = guardrailPkg;
 
         checks = {
-          tests = pkgs.python313Packages.callPackage ./nix/tests.nix { };
+          tests = pkgs.python313Packages.callPackage ./nix/tests.nix {
+            python3 = pkgs.python313;
+          };
         };
 
         devShells.default = pkgs.mkShell {
@@ -27,7 +29,7 @@
           packages = with pkgs; [
             python
             uv
-            gitleaks
+            betterleaks
             pythonPackages.pytest
             pythonPackages.pytest-asyncio
             pythonPackages.ruff
@@ -39,7 +41,7 @@
             export PYTHONUNBUFFERED=1
             export LD_LIBRARY_PATH="${pkgs.stdenv.cc.cc.lib}/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
             # Absolute store path: keep the guardrail independent of operator PATH.
-            export GITLEAKS_BINARY="${pkgs.gitleaks}/bin/gitleaks"
+            export BETTERLEAKS_BINARY="${pkgs.betterleaks}/bin/betterleaks"
             uv sync --all-extras
           '';
 

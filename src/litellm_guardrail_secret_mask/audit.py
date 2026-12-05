@@ -1,7 +1,7 @@
 """Audit logging.
 
 One JSON object per line, never per-secret content. The log carries the rule
-id, the gitleaks fingerprint (which contains no secret material) and timing
+id, the betterleaks fingerprint (which contains no secret material) and timing
 exactly so an operator can answer "did something fire, and which rule" without
 the log itself becoming the leak.
 
@@ -71,7 +71,7 @@ class AuditLogger:
     ) -> None:
         """Record one finding.
 
-        Deliberately excludes the secret value and the gitleaks ``Match`` line;
+        Deliberately excludes the secret value and the betterleaks ``Match`` line;
         both would turn the audit trail into a second copy of the leak.
         """
         if not self.enabled:

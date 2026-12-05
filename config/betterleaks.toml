@@ -1,18 +1,25 @@
-# gitleaks configuration for the LiteLLM secret-mask guardrail.
+# Betterleaks configuration for the LiteLLM secret-mask guardrail.
 #
-# Differences from upstream gitleaks.toml:
+# Backend: betterleaks v1.x (https://github.com/betterleaks/betterleaks), the
+# scanner maintained by the original Gitleaks author. v1.x accepts the Gitleaks
+# TOML dialect, so this file is also a valid Gitleaks config.
+#
+# Differences from upstream betterleaks.toml:
 #
 # * No [extend] of the default ruleset: this file must keep working even when
-#   gitleaks ships from the nix store with no reachable default config, so the
-#   rules are declared here.
+#   betterleaks ships from the nix store with no reachable default config, so
+#   the rules are declared here.
 # * Every allowlist regex is anchored (^...$). Anchoring means "the whole
 #   candidate is placeholder text". An unanchored pattern would also exclude a
 #   real credential that merely contains the word, which is exactly the
 #   false-negative a masking guardrail cannot afford.
 #
-# Format reference: https://github.com/gitleaks/gitleaks#configuration
+# Format reference:
+#   https://github.com/betterleaks/betterleaks/blob/v1.x/docs/config.md
 
 title = "litellm-secret-mask"
+# Gitleaks config format version; betterleaks v1.x still validates this field.
+minVersion = "8.25.0"
 
 [allowlist]
 description = "Global placeholder exclusion"
@@ -32,7 +39,7 @@ regexes = [
   '''^[xX]+$''',
   '''^[0]+$''',
 ]
-# Paths never appear in this guardrail's scan target (always a temp file), so
+# Paths never appear in this guardrail's scan target (always stdin), so
 # path-based allowlisting is intentionally absent.
 
 [[rules]]

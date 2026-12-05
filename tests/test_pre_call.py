@@ -93,7 +93,7 @@ async def test_scan_error_blocks_by_default() -> None:
     from litellm.exceptions import GuardrailRaisedException
 
     guardrail = build_guardrail(
-        scanner=FakeScanner(error=ScanError("gitleaks timed out", kind="timeout")),
+        scanner=FakeScanner(error=ScanError("betterleaks timed out", kind="timeout")),
         scan_timeout_behavior="closed",
     )
     data = chat_request(f"maybe {SAMPLE_SECRET}")
@@ -103,12 +103,12 @@ async def test_scan_error_blocks_by_default() -> None:
 
 async def test_scan_error_can_fail_open() -> None:
     guardrail = build_guardrail(
-        scanner=FakeScanner(error=ScanError("gitleaks timed out", kind="timeout")),
+        scanner=FakeScanner(error=ScanError("betterleaks timed out", kind="timeout")),
         scan_timeout_behavior="open",
     )
     data = chat_request(f"maybe {SAMPLE_SECRET}")
     await guardrail.async_pre_call_hook(user_api_key_dict=None, cache=None, data=data)
-    # gitleaks never ran, so secrets presence is unknown; body is forwarded.
+    # betterleaks never ran, so secrets presence is unknown; body is forwarded.
     assert data["messages"][0]["content"] == f"maybe {SAMPLE_SECRET}"
 
 

@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
-"""Test double for the gitleaks CLI.
+"""Test double for the betterleaks CLI.
 
 Reproduces the contract the scanner depends on so the subprocess path can be
 tested without the real binary:
 
-* accepts the flags scanner.py passes (``--no-git``, ``--report-path``, ``-s``)
-* writes JSON findings to ``--report-path``
+* accepts the flags scanner.py passes (``stdin``, ``--report-path -``)
+* reads the scan target from stdin
+* writes JSON findings to stdout when ``--report-path`` is ``-``
 * silently supports ``version``
 * always exits 0, because scanner.py passes ``--exit-code 0`` and relies on the
   report rather than the status to decide
 
 Behaviour is driven by env vars so tests can script each scenario:
 
-    MOCK_GITLEAKS_MODE=clean|findings|garbage|no-report|slow|fail
-    MOCK_GITLEAKS_SECRET=<secret to report>
-    MOCK_GITLEAKS_RULE=<rule id to report>
+    MOCK_BETTERLEAKS_MODE=clean|findings|garbage|no-report|slow|fail
+    MOCK_BETTERLEAKS_SECRET=<secret to report>
+    MOCK_BETTERLEAKS_RULE=<rule id to report>
 """
 
 from __future__ import annotations
@@ -24,7 +25,7 @@ import os
 import sys
 import time
 
-MODE = os.environ.get("MOCK_GITLEAKS_MODE", "clean")
+MODE = os.environ.get("MOCK_BETTERLEAKS_MODE", "clean")
 
 
 def _flag(argv: list[str], name: str) -> str | None:
@@ -38,38 +39,34 @@ def main(argv: list[str]) -> int:
     if not argv:
         return 2
     if argv[0] == "version":
-        sys.stdout.write("8.30.1 (mock)\n")
+        sys.stdout.write("1.10.1 (mock)\n")
         return 0
-    if argv[0] != "detect":
+    if argv[0] != "stdin":
         return 2
 
     if MODE == "fail":
-        sys.stderr.write("mock gitleaks configured to fail\n")
+        sys.stderr.write("mock betterleaks configured to fail\n")
         return 1
     if MODE == "slow":
-        time.sleep(float(os.environ.get("MOCK_GITLEAKS_SLEEP", "2")))
+        time.sleep(float(os.environ.get("MOCK_BETTERLEAKS_SLEEP", "2")))
+
+    # Drain stdin so the parent's communicate() never blocks on a full pipe.
+    source = sys.stdin.read()
 
     report_path = _flag(argv, "--report-path")
-    source = _flag(argv, "-s")
 
-    if MODE == "no-report" or report_path is None:
+    if MODE == "no-report" or report_path != "-":
         return 0  # Exit clean without writing anything: untrustworthy verdict.
 
     if MODE == "garbage":
-        with open(report_path, "w", encoding="utf-8") as handle:
-            handle.write("{not json")
-        return 0
-
-    if MODE == "object":
-        with open(report_path, "w", encoding="utf-8") as handle:
-            handle.write('{"findings": []}')
+        sys.stdout.write("{not json")
         return 0
 
     findings: list[dict[str, object]] = []
     if MODE == "findings":
-        secret = os.environ.get("MOCK_GITLEAKS_SECRET", "")
-        rule = os.environ.get("MOCK_GITLEAKS_RULE", "generic-api-key")
-        # Mirror the real report shape: Secret is the replacement source and
+        secret = os.environ.get("MOCK_BETTERLEAKS_SECRET", "")
+        rule = os.environ.get("MOCK_BETTERLEAKS_RULE", "generic-api-key")
+        # Mirror the real v1 report shape: Secret is the replacement source and
         # Fingerprint is value-free.
         findings.append(
             {
@@ -81,7 +78,7 @@ def main(argv: list[str]) -> int:
                 "EndColumn": len(secret) + 1,
                 "Match": f'key = "{secret}"',
                 "Secret": secret,
-                "File": source or "sample.txt",
+                "File": "",
                 "Entropy": 5.0,
                 "Fingerprint": f"mock:{rule}",
             }
@@ -89,8 +86,7 @@ def main(argv: list[str]) -> int:
     elif MODE == "empty-secret":
         findings.append({"RuleID": "generic-api-key", "Secret": "", "Fingerprint": "mock:empty"})
 
-    with open(report_path, "w", encoding="utf-8") as handle:
-        json.dump(findings, handle)
+    json.dump(findings, sys.stdout)
     return 0
 
 

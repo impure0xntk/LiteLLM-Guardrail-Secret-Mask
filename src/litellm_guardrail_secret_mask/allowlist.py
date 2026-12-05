@@ -1,10 +1,10 @@
 """False-positive filtering.
 
-Two layers, because gitleaks' own TOML allowlist cannot express "the whole
+Two layers, because betterleaks' own TOML allowlist cannot express "the whole
 candidate looks like placeholder text" without also allowing a real token that
 happens to contain the same substring:
 
-* ``config/gitleaks.toml`` carries anchored regex allowlists, where the pattern
+* ``config/betterleaks.toml`` carries anchored regex allowlists, where the pattern
   must span the entire candidate (agent-guard's approach).
 * :func:`looks_like_placeholder` drops candidates Python-side for shapes TOML
   struggles with: single repeated characters, obvious placeholders, minimum

@@ -1,41 +1,44 @@
-# Secret Mask Guardrail for LiteLLM — 設計書
+# Secret Mask Guardrail for LiteLLM — Design
 
-gitleaks を検出エンジンとして使い、LiteLLM Proxy を通過する LLM トラフィックから
-秘密情報 (API キー / トークン / 秘密鍵 / 接続文字列) を除去する custom guardrail の設計。
+A custom LiteLLM guardrail that removes credentials (API keys / tokens / private
+keys / connection strings) from LLM traffic using `betterleaks` as the detection
+engine.
 
-- リポジトリ名 (予定): `litellm-guardrail-secret-mask`
-- パッケージ名: `litellm_guardrail_secret_mask`
-- Guardrail クラス: `SecretMaskGuardrail`
-- 対象 LiteLLM: `>=1.105` (hook 契約を 1.105.1 で検証済みの既存実装に合わせる)
-- 検出エンジン: gitleaks `>=8.30` (手元 8.30.1 で実測)
+- Package: `litellm_guardrail_secret_mask`
+- Guardrail class: `SecretMaskGuardrail`
+- Target LiteLLM: `>=1.102` (hook contract checked against 1.102.4)
+- Detection engine: `betterleaks >= 1.10` (v1.x report dialect) with v2 report
+  envelopes also accepted
 
 ---
 
-## 1. 背景と動機
+## 1. Background
 
-### 1.1 なぜ LiteLLM 層なのか
+### 1.1 Why the LiteLLM layer
 
-harness の `PreToolUse` hook (agent-guard / secret-guard 方式) は
-「エージェントがファイルを読む前」を守る。しかし LiteLLM を経由する経路では
-次が hook の外に出る:
+A harness-side `PreToolUse` hook (the agent-guard / secret-guard approach) guards
+"before the agent reads a file". Traffic routed through LiteLLM leaves paths that
+no client hook can see:
 
-| 経路 | PreToolUse hook で防げるか |
+| Path | Covered by a PreToolUse hook? |
 |---|---|
-| `Read` ツールによるファイル読み取り | 防げる |
-| `Bash` の `cat .env` | 防げる (コマンドパターン一致時) |
-| ユーザーが直接プロンプトに貼り付けたキー | **防げない** (UserPromptSubmit は block のみ) |
-| MCP サーバーが返したツール結果 | **防げない** (hook の外) |
-| モデルが生成した応答に含まれる漏洩 | **防げない** (post_call 相当が無い) |
-| サブエージェント / swarm 経由の间接読み取り | 部分的 |
+| `Read` tool file access | Yes |
+| `Bash` running `cat .env` | Yes, when the command pattern matches |
+| A key the user pasted straight into a prompt | **No** (`UserPromptSubmit` blocks only) |
+| Tool results returned by an MCP server | **No** (outside the hook) |
+| A leak in the model's own response | **No** (no post-call equivalent) |
+| Indirect reads via sub-agents / swarm | Partially |
 
-LiteLLM は全てのプロバイダ呼び出しの**一点**に位置する。ここに置けば
-クライアント (jcode / Codex / 任意の OpenAI 互換クライアント) の種別に依存せず、
-上表の「防げない」経路のうち外向き (プロンプト) と内向き (応答) を網羅できる。
+LiteLLM sits at the single point every provider call crosses. Placing the
+guardrail there covers the outbound (prompt) and inbound (response) halves of the
+table above regardless of which client is calling: jcode, Codex, or any other
+OpenAI-compatible client.
 
-### 1.2 LiteLLM 組み込み `hide-secrets` は使えない
+### 1.2 The built-in `hide-secrets` integration is unusable
 
-`litellm/types/guardrails.py` に `SupportedGuardrailIntegrations.HIDE_SECRETS = "hide-secrets"`
-が定義されているが、`guardrail_initializers.py` の `initialize_hide_secrets()` は:
+`litellm/types/guardrails.py` defines
+`SupportedGuardrailIntegrations.HIDE_SECRETS = "hide-secrets"`, but
+`guardrail_initializers.py` gates it behind the Enterprise package:
 
 ```python
 try:
@@ -46,78 +49,78 @@ except ImportError:
     raise Exception("Trying to use Secret Detection" + CommonProxyErrors.missing_enterprise_package.value)
 ```
 
-すなわち **Enterprise 版専用**。検出器は
-`enterprise/litellm_enterprise/enterprise_callbacks/secrets_plugins/` に
-ベンダー別 (adafruit / adobe / airtable / algolia / atlassian / coinbase …) に並び、
-`LitellmParams.detect_secrets_config` で調整する設計。OSS 版では import できない。
+The detectors live under
+`enterprise/litellm_enterprise/enterprise_callbacks/secrets_plugins/`, one module
+per vendor, tuned through `LitellmParams.detect_secrets_config`. The OSS
+distribution ships none of it, so a self-contained guardrail that shells out to
+betterleaks is the only option.
 
-自作 guardrail で gitleaks を呼ぶのが OSS での現実解。
+### 1.3 Template
 
-### 1.3 雛形
-
-`impure0xntk/LiteLLM-Guardrail-Codex-MCP` の構成をそのまま踏襲する。
-同リポジトリは nixos-reactor の
-`submodules/nix-pkgs/pkgs/tree/litellm-guardrail-codex-mcp/default.nix` から
-既に取り込まれており、ビルド・配線経路が実証済み。
-
----
-
-## 2. 脅威モデル
-
-### 2.1 守るもの
-
-LLM プロバイダ (OpenRouter / Anthropic / OpenAI / GitHub Copilot 他) へ送信される
-リクエスト本文、およびそこから返るレスポンス本文。
-
-### 2.2 守らないもの (明示的にスコープ外)
-
-- 既にディスク上の `~/.claude` / `~/.jcode` トランスクリプトに書かれた秘密
-  (→ `slhck/scrub-claude-sessions` / `selan-ai/whatileaked` の領域)
-- git 履歴に commit 済みの秘密 (→ pre-commit hook / CI の領域)
-- クライアント端末上での表示 (エージェント harness 自身の transcript)
-- LiteLLM の DB / ログに書き込まれるメタデータ
-  (→ `logging_only` の扱いは §7.3 で別途定める)
-
-### 2.3 前提
-
-gitleaks は「検出漏れがあり得る」スキャナである。本 guardrail は
-**defense-in-depth の一層**であり、唯一の防壁として設計しない。
-agent-guard の README が明言する通り「vault / DLP / EDR / credential rotator ではない」。
+The layout follows `impure0xntk/LiteLLM-Guardrail-Codex-MCP`, already vendored
+into nixos-reactor at
+`submodules/nix-pkgs/pkgs/tree/litellm-guardrail-codex-mcp/default.nix`, so the
+build and wiring path is proven.
 
 ---
 
-## 3. 検出エンジン: gitleaks の呼び出し契約
+## 2. Threat model
 
-### 3.1 コマンド
+### 2.1 What is protected
+
+Request bodies sent to LLM providers (OpenRouter / Anthropic / OpenAI / GitHub
+Copilot and others) and the response bodies coming back.
+
+### 2.2 Explicitly out of scope
+
+- Secrets already written to on-disk `~/.claude` / `~/.jcode` transcripts
+  (that is `slhck/scrub-claude-sessions` / `selan-ai/whatileaked` territory)
+- Secrets already committed to git history (pre-commit hooks / CI territory)
+- Display on the client terminal, i.e. the agent harness's own transcript
+- Metadata written into LiteLLM's own database and logs
+  (`logging_only` is not usable here; see §7.3)
+
+### 2.3 Assumption
+
+betterleaks is a scanner with false negatives. This guardrail is **one layer of
+defense-in-depth**, not the only wall. As the agent-guard README states, it is
+not a vault, DLP, EDR or credential rotator.
+
+---
+
+## 3. Detection engine: the betterleaks contract
+
+### 3.1 Command
 
 ```bash
-gitleaks detect \
-  --no-git \
+betterleaks stdin \
   --no-banner \
   --log-level fatal \
   --exit-code 0 \
   --report-format json \
-  --report-path <tmpfile.json> \
-  --config <gitleaks.toml> \
-  -s <tmpfile.txt>
+  --report-path - \
+  --config <betterleaks.toml>
 ```
 
-各フラグの根拠 (手元 8.30.1 で実測):
+The body arrives on stdin and the JSON report comes back on stdout, so no temp
+file is involved and the scan target never reaches a shell argument list where
+quoting and length limits both bite.
 
-| フラグ | 理由 |
+| Flag | Reason |
 |---|---|
-| `--no-git` | スキャン対象は git 履歴ではなくツール呼び出しの本文。repo 外でも動作する |
-| `--exit-code 0` | 検出時の終了コード 1 を「エラー」と誤判定させない。判定はレポート JSON で行う |
-| `--no-banner --log-level fatal` | stderr を完全に黙らせる。`-v` だけでは `INF scanned ~42 bytes` が残る (実測) |
-| `--report-format json` | 機械可読。置換元文字列を `.Secret` から取る |
-| `-s <file>` | gitleaks は stdin を直接取れない。一時ファイル経由が必須 |
+| `stdin` subcommand | The mode that reads the scan target from stdin and writes the report to stdout |
+| `--exit-code 0` | Keeps detection (exit 1) from masquerading as tool failure. The verdict comes from the report |
+| `--no-banner --log-level fatal` | Silences stderr completely so stdout stays pure JSON. `-v` alone still leaves `INF scanned ~42 bytes` |
+| `--report-format json` | Machine readable; the replacement source is `.Secret` |
+| `--report-path -` | Writes the report to stdout instead of a file |
+| `--config <toml>` | Optional; omitted means the config bundled in the package |
 
-`--redact` は**使わない**。付けると `.Secret` / `.Match` が `REDACTED` に潰れ、
-置換に必要な生文字列が取得できなくなる (実測で確認)。
+`--redact` is deliberately **not** passed. It flattens `.Secret` and `.Match`
+to `REDACTED`, destroying the string needed for replacement.
 
-### 3.2 レポート JSON の形
+### 3.2 Report shapes
 
-検出あり:
+betterleaks v1.x writes a bare JSON array:
 
 ```json
 [{
@@ -125,41 +128,54 @@ gitleaks detect \
   "Description": "Detected a Generic API Key, ...",
   "StartLine": 201, "EndLine": 201,
   "StartColumn": 9, "EndColumn": 71,
-  "Match": "OPENAI_API_KEY = \"sk-proj-XPrOtQ98B4Zu5vIEeUQGJxYsWb7TAC61GwXd\"",
-  "Secret": "sk-proj-XPrOtQ98B4Zu5vIEeUQGJxYsWb7TAC61GwXd",
-  "File": "sample.txt",
+  "Match": "OPENAI_API_KEY = \"sk-...\"",
+  "Secret": "sk-...",
+  "File": "",
   "Entropy": 5.186704,
-  "Fingerprint": "sample.txt:generic-api-key:201"
+  "Fingerprint": "stdin:generic-api-key:201"
 }]
 ```
 
-検出なし: `[]` (バイト列 3 バイト。**空配列であり null でもオブジェクトでもない**)
+v2 wraps the same data in an object envelope with snake_case keys and nests the
+secret under `match.value`:
 
-利用するフィールド:
+```json
+{"schema_version": "2", "findings": [{
+  "rule_id": "generic-api-key",
+  "match": {"value": "sk-...", "fingerprint": "stdin:generic-api-key:201"}
+}], "scan": {}}
+```
 
-- `.Secret` — 置換元。空文字列の finding が混入するので必ず除外する
-- `.RuleID` — 監査ログ / 設定の `on_sensitive_data` 判定に使う
-- `.Fingerprint` — キャッシュキー。secret 値を含まない
+`SecretScanner.parse_report` accepts both and normalises them, so the guardrail
+works against either major version. A report that is neither a bare array nor an
+object carrying a `findings` list is a `bad_report`.
 
-**使わない**: `.Match`, `.StartLine`, `.StartColumn`, `.EndColumn`, `.File`, `.Commit`。
-`-s` に一時ファイルを渡すため `File` は常に一時ファイル名であり無意味。
-位置情報も部分文字列置換しかしない本設計では不要。
+No detection writes `[]` — an empty array, not `null` and not an object.
 
-### 3.3 実測レイテンシ (手元: i7-14700F, gitleaks 8.30.1)
+Fields consumed:
 
-| 入力サイズ | 所要時間 |
+- `.Secret` / `match.value` — the replacement source. Empty strings are dropped
+- `.RuleID` / `rule_id` — audit logging and the `deny_rule_ids` decision
+- `.Fingerprint` — cache key, contains no secret material
+
+Unused: `.Match`, line/column data, `.File`. The scan target is always stdin and
+replacement is substring-based, so positional data has no consumer.
+
+### 3.3 Measured latency (i7-14700F, betterleaks 8.30.1)
+
+| Input | Duration |
 |---|---|
-| 22 KB (検出 1 件) | 34〜36 ms |
-| 1 MB (検出 0 件) | 133〜134 ms |
+| 22 KB (1 finding) | 34–36 ms |
+| 1 MB (0 findings) | 133–134 ms |
 
-**プロセス起動 + 設定読み込みの固定コストが支配的**。hook ごとに毎回 spawn すると
-リクエスト直列あたり 35 ms 以上を消費する。§6 の最適化が必須条件。
+Process spawn plus config load dominates. Spawning per hook invocation would cost
+35 ms or more on every serialised request, which is what §6 exists to avoid.
 
 ---
 
-## 4. LiteLLM 統合ポイント
+## 4. LiteLLM integration point
 
-### 4.1 利用可能な hook
+### 4.1 Available hooks
 
 `litellm/types/guardrails.py`:
 
@@ -175,21 +191,27 @@ class GuardrailEventHooks(str, Enum):
     realtime_input_transcription = "realtime_input_transcription"
 ```
 
-本 guardrail が実装するもの:
+Implemented here:
 
-| hook | 用途 |
+| Hook | Purpose |
 |---|---|
-| `async_pre_call_hook` | 外向き。プロンプト `/ tool` 定義 / `function_call` 引数をマスク |
-| `async_post_call_success_hook` | 内向き。非ストリーミング応答をマスク |
-| `async_post_call_streaming_iterator_hook` | 内向き。SSE チャンクをマスク |
+| `async_pre_call_hook` | Outbound. Masks prompt / content-part text |
+| `async_post_call_success_hook` | Inbound. Masks non-streaming responses |
+| `async_post_call_streaming_iterator_hook` | Inbound. Masks SSE chunks |
 
-`pre_mcp_call` / `post_mcp_call` は MCP ツール呼び出し自体を守る。
-v1 では実装せず §10 の拡張に置く。
+`SUPPORTED_EVENT_HOOKS` lists `pre_call` and `post_call`. The streaming iterator
+hook is armed by `post_call`, so it is not declared separately.
+`_coerce_event_hook` forces both hooks into the configured `mode` even when the
+operator lists only one, because a single-sided config silently loses half the
+coverage.
 
-### 4.2 基底クラスの契約
+`pre_mcp_call` / `post_mcp_call` guard the MCP tool call itself and are deferred
+(§10).
 
-`litellm.integrations.custom_guardrail.CustomGuardrail` を継承。
-`__init__` の主要引数:
+### 4.2 Base class contract
+
+`litellm.integrations.custom_guardrail.CustomGuardrail` is subclassed. The
+constructor arguments that matter:
 
 ```python
 guardrail_name: str | None = None
@@ -199,18 +221,25 @@ default_on: bool = False
 mask_request_content: bool = False
 mask_response_content: bool = False
 on_violation: str | None = None
-on_sensitive_data: str | None = None          # "block" (default) | "route"
+on_sensitive_data: str | None = None  # "block" (default) | "route"
 sensitive_data_route_to_model: str | None = None
 run_in_parallel: bool = False
 only_scan_new_messages: bool = False
 timeout: float | None = None
 ```
 
-**`default_on=True` が必須**。Codex MCP guardrail の実装コメントに明記されている通り、
-`False` だと `should_run_guardrail()` が `False` を返し hook が一度も呼ばれない。
+**`default_on=True` is mandatory.** With `False`, `should_run_guardrail()`
+returns `False` and no hook ever fires. `initialize_guardrail` therefore defaults
+it to `True`.
 
-`only_scan_new_messages` は**併用不可**:
-`filter_new_texts_for_session()` が
+`supported_event_hooks` must be set as an instance attribute, not only via
+`get_supported_event_hooks()`: `CustomGuardrail.__init__` validates the
+configured `mode` against the attribute, while the classmethod only feeds the
+admin UI.
+
+`only_scan_new_messages` is unusable here.
+`filter_new_texts_for_session()` falls back to a full scan whenever masking is
+on:
 
 ```python
 if self.mask_request_content or self.mask_response_content:
@@ -221,27 +250,25 @@ if self.mask_request_content or self.mask_response_content:
     return None
 ```
 
-で full scan にフォールバックする。本 guardrail は常に mask を行うため
-このオプションは設定しても無効。設計上 `False` 固定とする。
+This guardrail always masks, so the option is fixed to `False`.
 
-### 4.3 ブロックとマスクの使い分け
+### 4.3 Masking versus blocking
 
-`custom_guardrail.py` が定義する例外:
+`custom_guardrail.py` defines:
 
 ```python
-GuardrailRaisedException   # 汎用。400 でリクエストを落とす
-BlockedPiiEntityError      # PII 検出
-ModifyResponseException    # passthrough モード違反
+GuardrailRaisedException  # generic; fails the request with 400
+BlockedPiiEntityError     # PII detection
+ModifyResponseException   # passthrough-mode violation
 ```
 
-本 guardrail の既定動作は **mask (置換して通す)** であり、例外を投げない。
-`on_sensitive_data = "block"` を選んだ場合のみ `GuardrailRaisedException` を送出。
+The default behaviour is **mask and forward**; no exception is raised.
+`on_detection = "block"`, or any finding whose rule is in `deny_rule_ids`,
+raises `GuardrailRaisedException` with status 400.
 
 ---
 
-## 5. コンポーネント構成
-
-Codex MCP guardrail と同一のファイル分割にする。
+## 5. Components
 
 ```
 litellm-guardrail-secret-mask/
@@ -250,17 +277,18 @@ litellm-guardrail-secret-mask/
 ├── README.md
 ├── LICENSE
 ├── nix/
-│   └── package.nix
+│   ├── package.nix
+│   └── tests.nix
 ├── src/litellm_guardrail_secret_mask/
 │   ├── __init__.py          # PEP 562 lazy export
 │   ├── config.py            # Pydantic config model
 │   ├── guardrail.py         # SecretMaskGuardrail + initialize_guardrail
-│   ├── scanner.py           # gitleaks 呼び出し + レポート解析
-│   ├── masking.py           # 置換アルゴリズム
-│   ├── allowlist.py         # 誤検知除外
-│   └── audit.py             # 監査ログ出力
+│   ├── scanner.py           # betterleaks invocation + report parsing
+│   ├── masking.py           # replacement algorithm
+│   ├── allowlist.py         # false-positive filtering
+│   └── audit.py             # JSONL audit sink
 ├── config/
-│   └── gitleaks.toml
+│   └── betterleaks.toml
 ├── examples/
 │   └── config.example.yaml
 └── tests/
@@ -271,22 +299,20 @@ litellm-guardrail-secret-mask/
     ├── test_pre_call.py
     ├── test_post_call.py
     ├── test_streaming.py
+    ├── test_real_betterleaks.py
     └── fixtures/
-        └── mock-gitleaks    # gitleaks を差し替えるテスト用スタブ
+        └── mock-betterleaks    # stub standing in for the real binary
 ```
 
-### 5.1 `scanner.py` — gitleaks 呼び出し
+### 5.1 `scanner.py` — betterleaks invocation
 
-責務:
+Responsibilities:
 
-- 一時ファイルへテキストを書く (`tempfile.NamedTemporaryFile`)
-- `asyncio.create_subprocess_exec` で gitleaks を起動
-  (hook は async なので `subprocess.run` はイベントループを止める。**禁止**)
-- レポート JSON を読み `.Secret` / `.RuleID` / `.Fingerprint` を抽出
-- タイムアウト / バイナリ不在 / 不正 JSON を `ScanError` に正規化
-
-固定コスト削減のため **gitleaks は 1 リクエストあたり 1 回だけ**起動する
-(§6.2 の連結スキャン)。
+- Spawn `betterleaks stdin` through `asyncio.create_subprocess_exec`
+  (`subprocess.run` blocks the event loop and is banned in an async hook)
+- Feed the joined body on stdin, read the JSON report from stdout
+- Reduce the report to `Finding` values
+- Collapse timeout / missing binary / malformed report into `ScanError`
 
 ```python
 @dataclass(frozen=True, slots=True)
@@ -296,55 +322,80 @@ class Finding:
     fingerprint: str
 ```
 
-空文字列の `secret` は生成時に除去する。gitleaks は空マッチを返すことがあり、
-そのまま置換に回すとテキスト全体が破壊される。
+`ScanError` carries a `kind` (`missing_binary`, `timeout`, `nonzero_exit`,
+`missing_report`, `bad_report`) so callers make one fail-open/closed decision
+instead of switching on exception types. The message never contains secret
+material.
 
-### 5.2 `masking.py` — 置換アルゴリズム
+Binary resolution order, in `resolve_betterleaks_binary`:
 
-agent-guard の `tests/redaction-plan.sh` が検証している不変条件を踏襲:
+1. the explicit `betterleaks_binary` config value, when it is not the bare
+   default name
+2. the `BETTERLEAKS_BINARY` environment variable
+3. the store path recorded at build time in `_betterleaks_path.py`
+4. `PATH`
 
-1. **長い secret から順に置換する**
-   `["abcd", "abcd-long"]` を短い順に適用すると `abcd-long` が
-   `[REDACTED]-long` に壊れ、残る `abcd-long` が検出漏れになる。
-   `.Secret` を `len` 降順ソートしてから `str.replace` を回す。
-2. **正規表現を使わない**
-   secret には `$`, `{`, `\`, `|` などが平気で入る。`re.escape` を挟むより
-   部分文字列置換 (`str.replace`) の方が安全で速い。
-3. **空 secret を捨てる**
-   `while` での無限置換 / 全文字挿入を防ぐ。
+An explicit absolute path that does not exist is honoured as-is, so a
+misconfigured deployment keeps reporting `missing_binary` instead of silently
+becoming whatever `PATH` happens to point at.
 
-置換トークンは 2 種:
+`check_binary()` runs `betterleaks version` once and raises `missing_binary` when
+that fails, so an absent scanner is a startup failure rather than a per-request
+surprise.
 
-| モード | トークン | 用途 |
+Empty secrets are dropped at parse time. betterleaks occasionally emits empty
+matches and replacing on `""` would insert the token between every character.
+
+### 5.2 `masking.py` — replacement
+
+Substring replacement only, never regex: a real secret routinely contains `$`,
+`{`, `\` and `|`, and escaping each one is slower and more error-prone than
+`str.replace`.
+
+Two invariants carried over from agent-guard's redaction tests:
+
+1. **Longest secret first.** Applying `abcd` before `abcd-long` turns the longer
+   value into `[REDACTED]-long` and leaves a detectable remainder. The plan is
+   sorted by `len(secret)` descending.
+2. **Drop empty secrets.** Replacing on `""` inserts the token everywhere.
+
+Two placeholder styles:
+
+| Mode | Token | Purpose |
 |---|---|---|
-| `irreversible` | `[REDACTED:generic-api-key]` | 既定。ルール ID で種別を示す |
-| `reversible` | `<SECRET_1>` | 同一 secret を同一トークンに畳む。§7.2 で復元 |
+| `irreversible` | `[REDACTED:generic-api-key]` | Default. Names the rule that fired |
+| `reversible` | `<SECRET_1>` | Collapses one secret to one token; restored via §7.2 |
 
-`reversible` は Presidio の `pii_tokens` に相当する (`_finalize_presidio_anonymize_numbered_tokens`)。
-Presidio 実装を参考に:
+`reversible` mirrors Presidio's `pii_tokens`
+(`_finalize_presidio_anonymize_numbered_tokens`):
 
-- マッピングは `request_data["metadata"]["secret_tokens"]` に**リクエスト単位**で保持する。
-  グローバル辞書は並行リクエストで衝突するため禁止
-  (Codex MCP guardrail の requirement 7 と同じ理由)
-- 番号は既存トークン数と検出数の**大きい方 + 1** から払い出す
-  (`spare_numbers = count(max(len(pii_tokens), len(runs)) + 1)`)
-- 同じ番号が別の値で既に使われていたら予備番号を採る
+- The map lives in `data["metadata"]["secret_tokens"]`, **per request**. A global
+  dict collides across concurrent requests and hands one caller another caller's
+  secret.
+- Numbers are allocated from `max(len(tokens), len(findings)) + 1`, skipping any
+  number already bound to a different value (Presidio's spare-number rule).
 
-### 5.3 `allowlist.py` — 誤検知除外
+`build_mask_plan` returns `(secret, placeholder)` pairs; `mask_text_with_plan`
+applies them and returns a `MaskResult` whose `texts` map (original → masked)
+lets the caller write each masked run back onto the exact message or chunk it
+came from. `MaskResult.tokens` is the reversible map and is the one piece that
+must never reach a log sink.
 
-gitleaks 標準の `[[allowlists]]` を `config/gitleaks.toml` に書き、
-加えて Python 側で次を弾く:
+### 5.3 `allowlist.py` — false positives
 
-- 長さ 4 未満の secret (ほぼ確実に誤検知)
-- 全て同一文字 (`0000000`, `xxxxxxx`)
-- `changeme` / `your-...` / `${VAR}` / `<password>` 等のプレースホルダ
+Two layers. `config/betterleaks.toml` carries anchored `[[allowlists]]` regexes,
+and Python drops what TOML cannot express:
 
-agent-guard の `gitleaks.toml` が実装している allowlist は**アンカー付き**である点が重要。
-`(?i)^[a-z0-9]*example[_-]?(token|key|secret|password)[a-z0-9]*$` のように
-secret **全体**が プレースホルダ形のときだけ除外する。部分文字列で除外すると
-本物のトークンがすり抜ける。
+- candidates shorter than `min_secret_length`
+- a single character repeated (`0000000`, `xxxxxxx`)
+- placeholders: `changeme`, `your-api-key`, `${VAR}`, `{{ SECRET }}`,
+  `%ENV%`, `<password>`, `****`
 
-### 5.4 `config.py` — 設定モデル
+Anchoring is the point. `(?i)^[a-z0-9]*example[_-]?(token|key|secret|password)[a-z0-9]*$`
+excludes a candidate only when the **whole** value is placeholder-shaped.
+Substring matching would let a genuine token containing `example` through.
+
+### 5.4 `config.py` — configuration model
 
 ```python
 class SecretMaskGuardrailConfigModel(GuardrailConfigModel):
@@ -352,25 +403,35 @@ class SecretMaskGuardrailConfigModel(GuardrailConfigModel):
     scan_scope: Literal["input", "output", "both"] = "both"
     token_mode: Literal["irreversible", "reversible"] = "irreversible"
     on_detection: Literal["mask", "block"] = "mask"
-    deny_rule_ids: list[str] = []          # この rule は mask せず block
-    target_models: list[str] | None = None
-    gitleaks_binary: str = "gitleaks"
-    gitleaks_config: str | None = None     # None ならパッケージ同梱を使う
-    gitleaks_timeout_seconds: float = 5.0
+    deny_rule_ids: list[str] = []          # these rules block, never mask
+    target_models: list[str] | None = None # fnmatch patterns
+    betterleaks_binary: str = "betterleaks"
+    betterleaks_config: str | None = None  # None = bundled TOML
+    betterleaks_timeout_seconds: float = 5.0
     scan_timeout_behavior: Literal["open", "closed"] = "closed"
-    max_scan_bytes: int = 262144           # 256 KB 超は切り詰め
+    verify_after_mask: bool = True
+    max_scan_bytes: int = 262144
+    max_stream_buffer_bytes: int = 65536
     cache_findings: bool = True
+    min_secret_length: int = 4
     logging: bool = False
     audit_log_path: str | None = None
+    streaming: bool = True
 ```
 
-`scan_timeout_behavior` の既定は **closed** にする。理由は §8.2。
+`scan_timeout_behavior` defaults to **closed** (§8.2). `GuardrailConfigModel` is
+imported defensively because the import path moved between litellm versions; the
+fallback is a plain `BaseModel` so a type-only import never breaks the module.
 
-### 5.5 `guardrail.py` — hook 実装
+The constructor takes the same fields plus `enable_logging` (mapped from the
+config's `logging`) and an injectable `scanner` for tests. Every value goes
+through a coercion helper: YAML hands over `"false"` and `"off"` as truthy
+strings and `~` as `None`, and plain Python truthiness would leave a flag on when
+the operator meant the opposite.
+
+### 5.5 `guardrail.py` — hooks
 
 #### `async_pre_call_hook`
-
-署名は既存実装に合わせる:
 
 ```python
 async def async_pre_call_hook(
@@ -382,133 +443,132 @@ async def async_pre_call_hook(
 ) -> None:
 ```
 
-走査対象:
+Scanned text, via `_iter_message_text`:
 
-- `data["messages"][*]["content"]`
-  - `str` の他、`list` (OpenAI の content parts) も来る。
-    `part["type"] == "text"` の `part["text"]` だけを対象にする
-    (`"image_url"` を文字列置換すると base64 が壊れる)
-- `data["tools"][*]["function"]["parameters"]` v2 以降 (§10)
-- `data["messages"][*]["tool_calls"][*]["function"]["arguments"]` v2 以降
+- `data["messages"][*]["content"]` when it is a `str`
+- content-part lists, restricted to `type` in
+  `{"text", "input_text", "output_text"}`. An `image_url` part must never be
+  string-replaced; rewriting base64 destroys the payload
+- Responses API `input` / `output` text blocks
 
-Codex MCP guardrail が実証した通り、**`data` を in-place で書き換えれば
-上流リクエスト本文に反映される** (`ProxyLogging.pre_call_hook` →
-`_process_guardrail_callback` が dict を rebind し、`/v1/responses` が同じ dict を使い続ける)。
+Rewriting `data` in place is what reaches the upstream request body:
+`ProxyLogging.pre_call_hook` → `_process_guardrail_callback` rebinds the dict
+returned by `process_pre_call_hook_response` and `/v1/responses` keeps using that
+same dict.
 
-マスク結果のトークンマッピングは `data["metadata"]["secret_tokens"]` に格納。
-`async_post_call_streaming_iterator_hook` が同じ `request_data["metadata"]` から読む。
+The reversible token map is stored under `data["metadata"]["secret_tokens"]` and
+read back by the streaming hook from the same `request_data["metadata"]`.
 
 #### `async_post_call_success_hook`
 
-`response.choices[*].message.content` を走査。
-`tool_calls[*].function.arguments` も v2 で対象にする。
+`_response_texts` / `_apply_to_response` walk `choices[*].message.content`,
+handling both typed objects and plain mappings, and write masked content back
+into whichever shape is present.
 
 #### `async_post_call_streaming_iterator_hook`
 
 ```python
 async def async_post_call_streaming_iterator_hook(
     self,
-    user_api_key_dict: UserAPIKeyAuth,
-    response: AsyncIterable[object],
+    user_api_key_dict: Any,
+    response: Any,
     request_data: dict,
-) -> AsyncGenerator[object, None]:
+) -> AsyncGenerator[Any]:
 ```
 
-Presidio 実装 (`_coalesce_first_sse_frame` / `_flush_unmaskable_buffer`) が示す困難:
-**境界を跨ぐ secret はチャンク単位では検出できない**。`sk-proj-` が前チャンク、
-残りが次チャンクに割れると両方すり抜ける。
+The difficulty Presidio's `_coalesce_first_sse_frame` /
+`_flush_unmaskable_buffer` documents: **a secret split across a chunk boundary
+is invisible to per-chunk scanning.** `sk-proj-` in one chunk and the tail in the
+next both slip through.
 
-v1 の対処:
+Behaviour:
 
-- デルタをバッファに蓄積し、**SSE の `data: ` フレーム境界まで**遅延させる
-- バッファが `max_scan_bytes` を超えたら、**バッファ全体をマスク済みで flush せず block**
-  (途中で切れた secret をそのまま流すより安全)
-- `bytes` チャンク (Anthropic native SSE) は復号不能なので passthrough するが、
-  ログに残す
+- Buffer deltas until an SSE frame boundary (a chunk ending in `\n`) before
+  scanning
+- Exceeding `max_stream_buffer_bytes` (64 KB, matching Presidio's
+  `_MAX_FIRST_SSE_FRAME_BYTES`) without a boundary **blocks** rather than
+  flushing text a half-secret may sit inside
+- `bytes` chunks (Anthropic native SSE framing) are not safely decodable and
+  pass through untouched
+- A trailing buffer with no terminator is masked rather than dropped, so the tail
+  of the response survives
 
-Presidio の `_flush_unmaskable_buffer` は「復元不能ならマスクなしで流す」を選ぶが、
-本 guardrail は **fail-closed を選ぶ**。秘密は「見逃す」より「遅い/失敗する」方がマシ。
+Presidio's `_flush_unmaskable_buffer` chooses "forward unmasked if it cannot be
+restored". This guardrail chooses **fail-closed**: a secret is better late or
+failed than missed.
 
 ---
 
-## 6. 性能設計
+## 6. Performance
 
-### 6.1 レイテンシ目標
+### 6.1 Targets
 
-§3.3 の実測から、素朴な実装は 1 リクエストあたり +35 ms 以上。目標:
+From §3.3, a naive implementation costs 35 ms or more per request.
 
-| 条件 | 追加レイテンシ |
+| Condition | Added latency |
 |---|---|
-| キャッシュヒット (同一 fingerprint) | < 1 ms |
-| 短期間の再スキャン | < 5 ms |
-| コールド (gitleaks 実行) | < 60 ms |
+| Cache hit (same digest) | < 1 ms |
+| Short-term rescan | < 5 ms |
+| Cold (betterleaks runs) | < 60 ms |
 
-### 6.2 最適化
+### 6.2 Techniques
 
-1. **1 リクエスト 1 spawn**
-   messages を改行で連結した 1 本のテキストを作り gitleaks に 1 回だけ渡す。
-   message 数に比例して spawn しない。位置情報は使わないため連結で問題ない。
-2. **fingerprint キャッシュ**
-   `CustomGuardrail` が持つ `DualCache` (`litellm.caching.DualCache`) に
-   fingerprint → Finding を載せる。secret 値をキャッシュに入れない
-   (fingerprint は値を含まないため安全)。
-3. **全体ハッシュで negative cache**
-   連結テキストの SHA-256 をキーに「検出なし」を覚える。
-   同一プロンプトの再送 (リトライ / ストリーム再開) でスキャンを丸ごとスキップ。
-4. **早期リターン**
-   長さが `len(min_secret_length)` 未満、または秘密キーワード
-   (`key` / `token` / `secret` / `password` / `AKIA` / `sk-` / `ghp_` …) を
-   一切含まないテキストは gitleaks を起動しない。
-   gitleaks 自身の `keywords` プリフィルタと同じ考え方を Python 側で先に通す。
-5. **非同期 spawn**
-   `asyncio.create_subprocess_exec`。`subprocess.run` はイベントループを
-   ブロックするため全面禁止。
-6. **サイズ上限**
-   `max_scan_bytes` (既定 256 KB) で連結テキストを切り詰める。
-   1 MB で 134 ms かかる実測値から、256 KB なら概ね 35〜50 ms に収まる。
+1. **One spawn per request.** `join_scan_text` concatenates per-message texts
+   with newlines into a single scan target. Positional fields are unused, so the
+   join loses nothing and spawn count stops scaling with message count.
+2. **Whole-text caches.** `SecretScanner` keeps a negative cache (SHA-256 of the
+   joined text → no findings) and a positive cache (digest → findings), so a
+   retry or stream resume of the same body skips the spawn entirely. A
+   `DualCache` handed in by litellm is used when present. Secrets are never
+   cached; fingerprints and digests do not contain them.
+3. **Cheap prefilter.** `looks_like_secret` mirrors betterleaks' own keyword
+   pass. Text carrying none of `key`, `token`, `secret`, `password`, `AKIA`,
+   `sk-`, `ghp_`, `-----begin`, `postgres://` and friends never spawns a process.
+4. **Async spawn.** `asyncio.create_subprocess_exec` throughout.
+5. **Size ceiling.** `max_scan_bytes` (256 KB default) truncates the joined
+   text. At 1 MB the measured cost is 134 ms; 256 KB lands near the 22 KB figure.
 
-### 6.3 ストリーミング
+### 6.3 Streaming
 
-初回フレームの coalesce は最大 64 KB まで (Presidio の
-`_MAX_FIRST_SSE_FRAME_BYTES` に合わせる)。
+First-frame coalescing is capped at `max_stream_buffer_bytes` (64 KB).
 
 ---
 
-## 7. 運用上の判断
+## 7. Operational decisions
 
-### 7.1 置換は「静的」にするか「可逆」にするか
+### 7.1 Static or reversible placeholders
 
 | | irreversible | reversible |
 |---|---|---|
-| トークン | `[REDACTED:generic-api-key]` | `<SECRET_1>` |
-| モデルが種別を知る | できる | できない |
-| 書き戻し時の復元 | 不可 | 可 |
-| 実装コスト | 低 | 中 (per-request マップ) |
-| 漏洩リスク | 低い | マップが壊れると漏洩 |
+| Token | `[REDACTED:generic-api-key]` | `<SECRET_1>` |
+| Model learns the kind | Yes | No |
+| Restoring the value | Impossible | Possible |
+| Implementation cost | Low | Medium (per-request map) |
+| Leak risk | Low | A broken map leaks |
 
-既定は `irreversible`。エージェント用途では「どの種類の秘密が含まれていたか」が
-分かれば十分で、値の復元は不要。`reversible` は
-Cloakroom / secretgate がやっている「agent が書いたファイルに実値を戻す」を
-やりたい場合のみ。v1 では実装するが既定 off。
+Default is `irreversible`. For agent use, knowing *which kind* of secret was
+present is enough; restoring the value is not needed. `reversible` exists for the
+Cloakroom / secretgate behaviour of writing real values back into files the agent
+produced, and is off by default.
 
-### 7.2 復元の危険性
+### 7.2 The danger of restoration
 
-`reversible` モードは **Presidio の `pii_tokens` と同じ危険**を抱える。
-マッピングが `request_data["metadata"]` に乗るため、
-メタデータがログ・DB・コールバックに流れた時点で平文が復元可能な状態で保存される。
-`audit.py` は `metadata` から `secret_tokens` を**必ず除外**してからログに書く。
+`reversible` carries the same risk as Presidio's `pii_tokens`: the map rides on
+request metadata, so the moment metadata flows into a log, DB row or callback the
+plaintext is recoverable. `audit.py` exposes `redact_metadata`, which strips
+`secret_tokens` before anything else writes metadata out.
 
-### 7.3 `logging_only` モード
+### 7.3 `logging_only` mode
 
-`CustomGuardrail.accepts_logging_only_mode()` は
-`apply_guardrail` を override している場合のみ True。本 guardrail は
-`apply_guardrail` を使わず hook を直接実装するので `logging_only` は使えない。
-監査だけ欲しい場合は `on_detection = "mask"` + `audit_log_path` で代替する。
+`CustomGuardrail.accepts_logging_only_mode()` returns True only when
+`apply_guardrail` is overridden. This guardrail implements hooks directly and
+never uses `apply_guardrail`, so `logging_only` is unavailable. For
+audit-without-masking, use `on_detection = "mask"` plus `audit_log_path`.
 
-### 7.4 監査ログ
+### 7.4 Audit log
 
-1 行 JSON。agent-guard の `SECRET_GUARD_FINDINGS_JSON` と同様、
-**secret 値・Match を絶対に含めない**:
+One JSON object per line. Like agent-guard's `SECRET_GUARD_FINDINGS_JSON`, it
+**never** contains the secret value or the `Match` line:
 
 ```json
 {"ts":"2026-10-28T14:20:26Z","session_id":"...","request_id":"...",
@@ -516,46 +576,51 @@ Cloakroom / secretgate がやっている「agent が書いたファイルに実
  "count":1,"action":"mask","elapsed_ms":34}
 ```
 
+`action` is one of `detected`, `mask`, `block`, `mask_failed`, `scan_error`,
+`fail_open`, `fail_closed`. Writes are lock-guarded and an `OSError` is logged
+rather than raised: the audit sink must never break a request.
+
 ---
 
-## 8. 失敗時の挙動
+## 8. Failure behaviour
 
-### 8.1 fail-open と fail-closed の定義
+### 8.1 fail-open versus fail-closed
 
-secret-guard の `core/scan.sh` がコメントで厳密に定義している区別を踏襲:
+The distinction secret-guard's `core/scan.sh` states in comments:
 
-- **fail-open してよい**: gitleaks が「走らなかった」ため
-  秘密の有無が**不明**な場合
-- **fail-closed すべき**: gitleaks が走って**検出した**のに置換に失敗した場合。
-  ここで open にすると guardrail の存在意義が消える
+- **fail-open is acceptable** when betterleaks *did not run*, so the presence of
+  secrets is **unknown**
+- **fail-closed is required** when betterleaks ran and **detected** something but
+  replacement failed. Opening here erases the reason the guardrail exists
 
-### 8.2 既定値
+### 8.2 Defaults
 
-| 状況 | 既定動作 | 設定キー |
+| Situation | Default | Key |
 |---|---|---|
-| gitleaks バイナリ不在 | **block** (起動時に warn) | - |
-| タイムアウト | **block** | `scan_timeout_behavior = "closed"` |
-| レポート JSON が壊れている | **block** | 同上 |
-| 置換後のテキストに secret が残っている | **block** | 同上 |
-| 検出 0 件 | そのまま通す | - |
+| betterleaks binary absent | **block** (warn at startup) | — |
+| Timeout | **block** | `scan_timeout_behavior = "closed"` |
+| Malformed report | **block** | same |
+| Secret survives masking | **block** | `verify_after_mask = true` |
+| 0 findings | forward | — |
 
-agent-guard は Claude Code / Codex プラグインの既定を open にしているが、
-LiteLLM はクライアントを選ばない一点であるため closed を既定にする。
-open にすると「gitleaks が消えた」ことに誰も気づかない。
+agent-guard defaults its Claude Code / Codex plugins to open, but LiteLLM is the
+one point that does not pick a client, so closed is the default here. With open,
+nobody notices that betterleaks disappeared.
 
-起動時に gitleaks の存在と `--version` を確認し、失敗したら
-guardrail 初期化自体を例外にする (Presidio が `PRESIDIO_ANALYZER_API_BASE`
-不在時に `raise Exception` するのと同じ)。
+`initialize_guardrail` builds the callback and `verify_binary()` awaits
+`check_binary()`, so a missing scanner raises at proxy boot rather than degrading
+every later request (the same shape as Presidio raising when
+`PRESIDIO_ANALYZER_API_BASE` is absent).
 
-### 8.3 置換後の再検証
+### 8.3 Post-mask verification
 
-mask を適用したテキストをもう一度 gitleaks に通し、finding が 0 になることを確認する。
-コストは 2 倍だが、§8.1 の「置換漏れで fail-open」を防ぐ唯一の確実な手段。
-`verify_after_mask: bool = True` で既定 on、性能優先時のみ off にできるようにする。
+Masked text is scanned again and any surviving finding blocks. It doubles scan
+cost and it is the only reliable way to catch a replacement miss, so
+`verify_after_mask` defaults to `True`.
 
 ---
 
-## 9. 設定例
+## 9. Configuration example
 
 ```yaml
 model_list:
@@ -568,16 +633,17 @@ guardrails:
   - guardrail_name: secret-mask
     litellm_params:
       guardrail: litellm_guardrail_secret_mask.SecretMaskGuardrail
-      mode: [pre_call, post_call]
-      default_on: true            # 必須。これが無いと hook が呼ばれない
-      scan_scope: both            # input | output | both
-      on_detection: mask          # mask | block
-      token_mode: irreversible    # irreversible | reversible
+      mode: [pre_call, post_call]   # both required; post_call arms streaming
+      default_on: true              # required; without it no hook runs
+      scan_scope: both              # input | output | both
+      on_detection: mask            # mask | block
+      token_mode: irreversible      # irreversible | reversible
       deny_rule_ids:
-        - private-key             # 秘密鍵は mask せず即 block
-      gitleaks_binary: gitleaks
-      gitleaks_timeout_seconds: 5.0
+        - private-key               # never mask a private key, block it
+      betterleaks_binary: betterleaks
+      betterleaks_timeout_seconds: 5.0
       scan_timeout_behavior: closed
+      verify_after_mask: true
       max_scan_bytes: 262144
       cache_findings: true
       logging: false
@@ -587,69 +653,94 @@ general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY
 ```
 
-`mode: [pre_call, post_call]` は両方必要。`post_call` が無いと
-ストリーミング hook も有効にならない (Presidio の `__init__` が
-`output_parse_pii` 時に `event_hook` を post_call まで拡張するのと同じ理由)。
+`mode: [pre_call, post_call]` needs both entries. Without `post_call` the
+streaming iterator hook is never armed, for the same reason Presidio's
+`__init__` extends `event_hook` to `post_call` when `output_parse_pii` is set.
 
 ---
 
-## 10. 実装順序
+## 10. Implementation order
 
-| 段階 | 内容 | 完了条件 |
+| Stage | Content | Done when |
 |---|---|---|
-| v0.1 | `scanner.py` + `masking.py` + テスト | 22 KB / 1 MB の実測値が再現できる |
-| v0.2 | `async_pre_call_hook` のみ。irreversible | プロンプト内の `sk-proj-...` が `[REDACTED]` になる |
-| v0.3 | `async_post_call_success_hook` | 非ストリーム応答がマスクされる |
-| v0.4 | `async_post_call_streaming_iterator_hook` | SSE で境界割れが block される |
-| v0.5 | fingerprint キャッシュ + 再検証 | §6.1 の目標値を満たす |
-| v0.6 | nix パッケージ + nixos-reactor 組み込み | `nixos-rebuild build` が通る |
-| v1.0 | reversible / audit / MCP hook | - |
+| v0.1 | `scanner.py` + `masking.py` + tests | 22 KB / 1 MB measurements reproduce |
+| v0.2 | `async_pre_call_hook`, irreversible | `sk-proj-...` in a prompt becomes `[REDACTED:...]` |
+| v0.3 | `async_post_call_success_hook` | Non-streaming responses are masked |
+| v0.4 | `async_post_call_streaming_iterator_hook` | A split secret blocks the stream |
+| v0.5 | Caches + post-mask verification | §6.1 targets met |
+| v0.6 | nix package + nixos-reactor wiring | `nixos-rebuild build` passes |
+| v1.0 | reversible / audit / MCP hooks | — |
 
-v2 以降 (本設計書では扱わない):
+Deferred beyond v1:
 
-- `data["tools"][*]["function"]["parameters"]` の走査
-- `tool_calls[*].function.arguments` の走査
+- scanning `data["tools"][*]["function"]["parameters"]`
+- scanning `tool_calls[*].function.arguments`
 - `pre_mcp_call` / `post_mcp_call`
-- 構造化 JSON の葉だけを walk する置換
-  (agent-guard の `JQ_SHAPE_SAFE_WALK` 相当。`type: "text"` 等のキーを壊さない)
+- structured JSON leaf-walking replacement
+  (agent-guard's `JQ_SHAPE_SAFE_WALK`, which avoids mangling keys like `type`)
 
 ---
 
-## 11. nixos-reactor への組み込み
+## 11. Nix packaging
 
-`machines/*/default.nix` の `services.litellm.package` は現在
-`pkgs.unstable.litellm` 固定。guardrail を含めるには litellm の python 環境に
-パッケージを注入する必要がある:
+`nix/package.nix` is a thin `buildPythonPackage` over the hatchling wheel with
+`litellm` and `betterleaks` as propagated inputs. `betterleaks` is propagated
+rather than dev-only because the consuming litellm environment must resolve the
+binary at runtime.
+
+`postInstall` writes the resolved store path next to the module:
+
+```nix
+postInstall = ''
+  cat > "$out/${python.sitePackages}/litellm_guardrail_secret_mask/_betterleaks_path.py" <<'EOF'
+BETTERLEAKS_BINARY = "${betterleaks}/bin/betterleaks"
+EOF
+'';
+```
+
+`resolve_betterleaks_binary` reads that module when the environment variable is
+unset, which is step 3 of §5.1.
+
+`nix/tests.nix` runs the suite inside the store with an absolute
+`BETTERLEAKS_BINARY`, which is also what turns on
+`tests/test_real_betterleaks.py` (it skips without a binary). The flake source is
+the git tree, so the `tests/fixtures/mock-betterleaks` stub is regenerated in
+`preCheck` with an explicit interpreter shebang
+(`#!${python3}/bin/python3`): `#!/usr/bin/env python3` cannot resolve `python3`
+in the build sandbox's PATH and fails with `ENOENT`, which the scanner reports as
+`missing_binary`.
+
+Wiring into nixos-reactor means injecting the package into litellm's Python
+environment:
 
 ```nix
 services.litellm = {
   package = pkgs.unstable.litellm.override {
-    # litellm の propagatedBuildInputs に guardrail を追加する
+    # add the guardrail to litellm's propagatedBuildInputs
   };
-  # または pythonEnv を丸ごと差し替える
+  # or replace the pythonEnv wholesale
 };
 ```
 
-採用時は Codex MCP guardrail 側の `nix/package.nix` がどう litellm に
-plugin を混ぜているかを先に確認し、同じ経路を使う。
-あわせて systemd サービスの `environment` に `GITLEAKS_BINARY` を追加し、
-nix store の絶対パスを渡す (PATH 依存を避ける)。
+The Codex MCP guardrail's `nix/package.nix` already shows how a plugin is mixed
+into litellm; use the same route. Set `BETTERLEAKS_BINARY` in the systemd unit's
+`environment` to the store path so nothing depends on `PATH`:
 
 ```nix
 environment = {
   # ...
-  GITLEAKS_BINARY = "${pkgs.unstable.gitleaks}/bin/gitleaks";
+  BETTERLEAKS_BINARY = "${pkgs.betterleaks}/bin/betterleaks";
 };
 ```
 
 ---
 
-## 12. 参考実装
+## 12. References
 
-| 対象 | 参照元 | 何を借りるか |
+| Subject | Source | What is borrowed |
 |---|---|---|
-| hook 構成 / nix パッケージ | `impure0xntk/LiteLLM-Guardrail-Codex-MCP` | ファイル分割、registry 登録、`data` in-place 書き換えの実証 |
-| gitleaks 呼び出し契 | `gramatr/secret-guard` `core/scan.sh` | stdin→gitleaks→JSON→文字列置換の流れ、fail-open の定義 |
-| deny + mask ビュー | `JeongJaeSoon/agent-guard` | 長い順置換、`gitleaks.toml` のアンカー付き allowlist |
-| 可逆トークン | litellm `presidio.py` | `pii_tokens` の per-request 保持と番号払い出し |
-| ストリーム境界 | litellm `presidio.py` | `_coalesce_first_sse_frame` の 64 KB 上限 |
+| Hook layout / nix packaging | `impure0xntk/LiteLLM-Guardrail-Codex-MCP` | File split, registry registration, proof that in-place `data` rewriting works |
+| betterleaks invocation | `gramatr/secret-guard` `core/scan.sh` | stdin → betterleaks → JSON → string replacement, the fail-open definition |
+| deny + mask view | `JeongJaeSoon/agent-guard` | Longest-first replacement, anchored `betterleaks.toml` allowlists |
+| Reversible tokens | litellm `presidio.py` | Per-request `pii_tokens` and number allocation |
+| Stream boundaries | litellm `presidio.py` | `_coalesce_first_sse_frame` and its 64 KB ceiling |

@@ -1,6 +1,6 @@
-"""gitleaks subprocess contract and report parsing.
+"""betterleaks subprocess contract and report parsing.
 
-These exercise the real argv and report-file handling via ``mock-gitleaks``;
+These exercise the real argv and stdin/stdout handling via ``mock-betterleaks``;
 everything else in the suite uses a fake scanner.
 """
 
@@ -20,11 +20,11 @@ from litellm_guardrail_secret_mask.scanner import (
     SecretScanner,
     join_scan_text,
     looks_like_secret,
-    resolve_gitleaks_binary,
+    resolve_betterleaks_binary,
 )
 
 FIXTURES = Path(__file__).parent / "fixtures"
-MOCK = FIXTURES / "mock-gitleaks"
+MOCK = FIXTURES / "mock-betterleaks"
 
 # sk-proj- prefix; not a real credential.
 SAMPLE_SECRET = "sk-proj-XPrOtQ98B4Zu5vIEeUQGJxYsWb7TAC61GwXd"
@@ -45,7 +45,7 @@ def mock_scanner(**overrides: object) -> SecretScanner:
 async def _scan(mode: str, text: str, **env: str) -> tuple[Finding, ...]:
     scanner = mock_scanner()
     previous = dict(os.environ)
-    os.environ["MOCK_GITLEAKS_MODE"] = mode
+    os.environ["MOCK_BETTERLEAKS_MODE"] = mode
     for key, value in env.items():
         os.environ[key] = value
     try:
@@ -56,7 +56,9 @@ async def _scan(mode: str, text: str, **env: str) -> tuple[Finding, ...]:
 
 
 def test_detection_returns_finding() -> None:
-    findings = asyncio.run(_scan("findings", f'key = "{SAMPLE_SECRET}"', MOCK_GITLEAKS_SECRET=SAMPLE_SECRET))
+    findings = asyncio.run(
+        _scan("findings", f'key = "{SAMPLE_SECRET}"', MOCK_BETTERLEAKS_SECRET=SAMPLE_SECRET)
+    )
     assert len(findings) == 1
     assert findings[0].secret == SAMPLE_SECRET
     assert findings[0].rule_id == "generic-api-key"
@@ -67,9 +69,9 @@ def test_clean_report_returns_empty() -> None:
 
 
 def test_prefilter_skips_process() -> None:
-    """Text with no secret keyword never spawns gitleaks."""
+    """Text with no secret keyword never spawns betterleaks."""
     scanner = mock_scanner()
-    scanner.binary = "/nonexistent/gitleaks"  # A spawn would fail; none happens.
+    scanner.binary = "/nonexistent/betterleaks"  # A spawn would fail; none happens.
     assert asyncio.run(scanner.scan("the weather is nice today")) == ()
 
 
@@ -79,10 +81,36 @@ def test_garbage_report_is_error() -> None:
     assert excinfo.value.kind == "bad_report"
 
 
-def test_object_report_is_error() -> None:
-    """gitleaks emits [] for 'no findings'; an object is malformed."""
+def test_v2_object_report_is_accepted() -> None:
+    """v2 writes an object envelope with findings under ``findings``."""
+    v2 = {
+        "schema_version": 2,
+        "findings": [
+            {
+                "finding_id": "test:finding:1",
+                "rule_id": "generic-api-key",
+                "description": "Generic API Key",
+                "location": {},
+                "match": {"value": SAMPLE_SECRET, "fingerprint": "test:finding:1"},
+            }
+        ],
+        "scan": {"target": "", "findings": 1},
+    }
+    findings = SecretScanner.parse_report(v2)
+    assert len(findings) == 1
+    assert findings[0].secret == SAMPLE_SECRET
+    assert findings[0].rule_id == "generic-api-key"
+    assert findings[0].fingerprint == "test:finding:1"
+
+
+def test_v2_empty_findings_is_empty() -> None:
+    assert SecretScanner.parse_report({"schema_version": 2, "findings": [], "scan": {}}) == ()
+
+
+def test_object_without_findings_is_error() -> None:
+    """A v1 bare object with no findings list is malformed."""
     with pytest.raises(ScanError):
-        asyncio.run(_scan("object", "api_key = abcdefghijklmnop"))
+        SecretScanner.parse_report({"foo": "bar"})
 
 
 def test_missing_report_is_error() -> None:
@@ -99,19 +127,19 @@ def test_tool_failure_is_error() -> None:
 
 def test_timeout_is_error() -> None:
     scanner = mock_scanner(timeout_seconds=0.2)
-    os.environ["MOCK_GITLEAKS_MODE"] = "slow"
-    os.environ["MOCK_GITLEAKS_SLEEP"] = "1"
+    os.environ["MOCK_BETTERLEAKS_MODE"] = "slow"
+    os.environ["MOCK_BETTERLEAKS_SLEEP"] = "1"
     try:
         with pytest.raises(ScanError) as excinfo:
             asyncio.run(scanner.scan("api_key = abcdefghijklmnop"))
         assert excinfo.value.kind == "timeout"
     finally:
-        os.environ.pop("MOCK_GITLEAKS_MODE", None)
-        os.environ.pop("MOCK_GITLEAKS_SLEEP", None)
+        os.environ.pop("MOCK_BETTERLEAKS_MODE", None)
+        os.environ.pop("MOCK_BETTERLEAKS_SLEEP", None)
 
 
 def test_missing_binary_reports_missing() -> None:
-    scanner = mock_scanner(binary="/nonexistent/gitleaks-does-not-exist")
+    scanner = mock_scanner(binary="/nonexistent/betterleaks-does-not-exist")
     with pytest.raises(ScanError) as excinfo:
         asyncio.run(scanner.scan("api_key = abcdefghijklmnop"))
     assert excinfo.value.kind == "missing_binary"
@@ -125,13 +153,13 @@ def test_empty_secret_is_dropped() -> None:
 
 def test_short_secrets_dropped_by_min_length() -> None:
     scanner = mock_scanner(min_secret_length=8)
-    os.environ["MOCK_GITLEAKS_MODE"] = "findings"
-    os.environ["MOCK_GITLEAKS_SECRET"] = "abc"
+    os.environ["MOCK_BETTERLEAKS_MODE"] = "findings"
+    os.environ["MOCK_BETTERLEAKS_SECRET"] = "abc"
     try:
         assert asyncio.run(scanner.scan("api_key = abc")) == ()
     finally:
-        os.environ.pop("MOCK_GITLEAKS_MODE", None)
-        os.environ.pop("MOCK_GITLEAKS_SECRET", None)
+        os.environ.pop("MOCK_BETTERLEAKS_MODE", None)
+        os.environ.pop("MOCK_BETTERLEAKS_SECRET", None)
 
 
 def test_findings_sorted_longest_first() -> None:
@@ -167,19 +195,19 @@ def test_parse_report_accepts_none_and_empty() -> None:
 
 def test_max_scan_bytes_truncates() -> None:
     scanner = mock_scanner(max_scan_bytes=32)
-    # Long, keyword-bearing input is truncated before the temp file is written.
+    # Long, keyword-bearing input is truncated before it reaches stdin.
     payload = "api_key = " + "x" * 200
-    os.environ["MOCK_GITLEAKS_MODE"] = "clean"
+    os.environ["MOCK_BETTERLEAKS_MODE"] = "clean"
     try:
         assert asyncio.run(scanner.scan(payload)) == ()
         assert len(scanner._positive_cache) == 0
     finally:
-        os.environ.pop("MOCK_GITLEAKS_MODE", None)
+        os.environ.pop("MOCK_BETTERLEAKS_MODE", None)
 
 
 def test_negative_cache_skips_second_spawn() -> None:
     scanner = mock_scanner()
-    os.environ["MOCK_GITLEAKS_MODE"] = "clean"
+    os.environ["MOCK_BETTERLEAKS_MODE"] = "clean"
     try:
         assert asyncio.run(scanner.scan("api_key = nothing-here")) == ()
         calls_after_first = len(scanner._negative_cache)
@@ -187,7 +215,7 @@ def test_negative_cache_skips_second_spawn() -> None:
         # Same digest: still one negative-cache entry, no new scan recorded.
         assert len(scanner._negative_cache) == calls_after_first == 1
     finally:
-        os.environ.pop("MOCK_GITLEAKS_MODE", None)
+        os.environ.pop("MOCK_BETTERLEAKS_MODE", None)
 
 
 def test_join_scan_text_skips_empties() -> None:
@@ -201,8 +229,8 @@ def test_looks_like_secret_keywords() -> None:
 
 
 def test_resolve_binary_prefers_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("GITLEAKS_BINARY", str(MOCK))
-    assert resolve_gitleaks_binary("gitleaks") == str(MOCK)
+    monkeypatch.setenv("BETTERLEAKS_BINARY", str(MOCK))
+    assert resolve_betterleaks_binary("betterleaks") == str(MOCK)
 
 
 def test_check_binary_returns_version() -> None:

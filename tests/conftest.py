@@ -1,8 +1,8 @@
 """Shared fixtures for the secret-mask guardrail tests.
 
-Most tests never spawn real gitleaks: ``fake_scanner`` reports findings
+Most tests never spawn real betterleaks: ``fake_scanner`` reports findings
 directly, which keeps the suite fast and runnable in environments without the
-binary. ``mock-gitleaks`` covers the subprocess contract (argv, report file,
+binary. ``mock-betterleaks`` covers the subprocess contract (argv, report file,
 exit code) that those tests stub out.
 """
 
@@ -27,7 +27,7 @@ FAKE_AWS_KEY = "AKIAIOSFODNN7EXAMPLE"
 
 
 class FakeScanner(SecretScanner):
-    """Scanner that returns preset findings instead of spawning gitleaks.
+    """Scanner that returns preset findings instead of spawning betterleaks.
 
     Counts scans so tests can assert the single-spawn-per-request optimization
     (a scan for the body plus one verification pass, not one per message).
@@ -42,7 +42,7 @@ class FakeScanner(SecretScanner):
         verify_findings: tuple[Finding, ...] = (),
         verify_error: ScanError | None = None,
     ) -> None:
-        super().__init__(binary="fake-gitleaks", cache_enabled=False)
+        super().__init__(binary="fake-betterleaks", cache_enabled=False)
         self.findings = findings
         self.error = error
         self.verify_findings = verify_findings

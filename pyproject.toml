@@ -1,12 +1,12 @@
 [project]
 name = "litellm-guardrail-secret-mask"
 version = "0.1.0"
-description = "LiteLLM custom guardrail that detects and masks secrets in LLM traffic using gitleaks."
+description = "LiteLLM custom guardrail that detects and masks secrets in LLM traffic using betterleaks."
 readme = "README.md"
 requires-python = ">=3.13"
 license = { text = "Apache-2.0" }
 authors = [{ name = "ntk" }]
-keywords = ["litellm", "guardrail", "gitleaks", "secret", "mask", "dlp"]
+keywords = ["litellm", "guardrail", "betterleaks", "secret", "mask", "dlp"]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Intended Audience :: Developers",
@@ -39,14 +39,14 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/litellm_guardrail_secret_mask"]
 
-# gitleaks.toml ships inside the package so deployments need no external config.
+# betterleaks.toml ships inside the package so deployments need no external config.
 [tool.hatch.build.targets.wheel.force-include]
-"config/gitleaks.toml" = "litellm_guardrail_secret_mask/data/gitleaks.toml"
+"config/betterleaks.toml" = "litellm_guardrail_secret_mask/data/betterleaks.toml"
 
 [tool.hatch.build.targets.sdist]
 include = [
   "src/litellm_guardrail_secret_mask",
-  "config/gitleaks.toml",
+  "config/betterleaks.toml",
   "tests",
   "README.md",
   "LICENSE",

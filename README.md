@@ -1,7 +1,7 @@
 # LiteLLM Guardrail: Secret Mask
 
 A [LiteLLM](https://github.com/BerriAI/litellm) custom guardrail that detects and
-masks secrets in LLM traffic using [gitleaks](https://github.com/gitleaks/gitleaks).
+masks secrets in LLM traffic using [betterleaks](https://github.com/betterleaks/betterleaks).
 
 LiteLLM sits at the single point every provider call crosses, so it covers paths a
 client-side hook structurally cannot:
@@ -14,7 +14,7 @@ client-side hook structurally cannot:
 
 LiteLLM's `hide-secrets` integration is Enterprise-only: its initializer imports
 from `litellm_enterprise`, which the OSS distribution does not ship. This package
-calls gitleaks directly instead.
+calls betterleaks directly instead.
 
 ## Install
 
@@ -22,10 +22,10 @@ calls gitleaks directly instead.
 pip install litellm-guardrail-secret-mask   # or: nix build
 ```
 
-Requires `gitleaks >= 8.30` on `PATH`, or point at it:
+Requires `betterleaks >= 1.10` on `PATH`, or point at it:
 
-- `gitleaks_binary` in the guardrail config,
-- the `GITLEAKS_BINARY` environment variable,
+- `betterleaks_binary` in the guardrail config,
+- the `BETTERLEAKS_BINARY` environment variable,
 - the nix-store path recorded at build time.
 
 ## Configure
@@ -40,7 +40,7 @@ guardrails:
       scan_scope: both          # input | output | both
       on_detection: mask        # mask | block
       audit_log_path: /var/log/litellm/secret-mask.jsonl
-      gitleaks_config: /etc/litellm/gitleaks.toml # optional custom TOML config
+      betterleaks_config: /etc/litellm/betterleaks.toml # optional custom TOML config
 ```
 
 See [`examples/config.example.yaml`](examples/config.example.yaml) for every option.
@@ -54,7 +54,7 @@ See [`examples/config.example.yaml`](examples/config.example.yaml) for every opt
 | `deny_rule_ids` | `[]` | These rules always block, even in `mask` mode. For example `private-key`. |
 | `scan_timeout_behavior` | `closed` | Missing binary, timeout or malformed report blocks rather than forwarding. |
 | `verify_after_mask` | `true` | Re-scans the masked text and blocks if anything survived. |
-| `gitleaks_config` | `null` | Path to a custom gitleaks TOML config file. |
+| `betterleaks_config` | `null` | Path to a custom betterleaks TOML config file. |
 | `target_models` | `null` | Model names or patterns (e.g., `openrouter/*`) this guardrail applies to. |
 | `min_secret_length` | `4` | Discard findings shorter than this length (near-certain false positives). |
 | `max_scan_bytes` | `262144` | Joined text length ceiling (256 KB) before scanning. |
@@ -67,18 +67,29 @@ A guardrail that silently stops working is worse than an outage, so anything tha
 makes the verdict untrustworthy blocks the request. Set
 `scan_timeout_behavior: open` to forward instead.
 
+### betterleaks v1 and v2
+
+Both report dialects are accepted, so the guardrail works against either major
+version:
+
+* `config/betterleaks.toml` is the v1.x (Gitleaks TOML dialect) config shipped
+  and used by default; nixpkgs provides betterleaks 1.10.1.
+* betterleaks v2 uses a different config format. Pass one with
+  `betterleaks_config`; the parser detects the v2 JSON envelope
+  (`{"schema_version", "findings", "scan"}`) automatically.
+
 ### False positives
 
 Two layers, both anchored so a real credential that merely contains a placeholder
 word is still masked:
 
-- `config/gitleaks.toml` allowlist regexes, which must span the whole candidate,
+- `config/betterleaks.toml` allowlist regexes, which must span the whole candidate,
 - `allowlist.py`, which drops repeated characters and obvious placeholders that
   TOML cannot anchor on.
 
 ## Audit log
 
-One JSON object per line. Contains the rule ID, the gitleaks fingerprint (which
+One JSON object per line. Contains the rule ID, the betterleaks fingerprint (which
 holds no secret material) and timing — never the secret or its match:
 
 ```json
@@ -91,16 +102,16 @@ In `reversible` mode the token map is plaintext-recoverable, so `audit.py` strip
 
 ## Scope
 
-This is one layer of defense-in-depth, not a DLP replacement. gitleaks misses
+This is one layer of defense-in-depth, not a DLP replacement. betterleaks misses
 things. It does not protect secrets already written to transcripts, git history,
 or LiteLLM's own logs.
 
 ## Development
 
 ```bash
-nix develop          # provides gitleaks, pytest, ruff
+nix develop          # provides betterleaks, pytest, ruff
 uv sync --all-extras
-pytest               # pass GITLEAKS_BINARY to include the integration tests
+pytest               # pass BETTERLEAKS_BINARY to include the integration tests
 nix flake check
 ```
 

@@ -17,12 +17,12 @@ except Exception:  # pragma: no cover - keep import lazy for type-only use
 
 
 __all__ = [
-    "DEFAULT_GITLEAKS_CONFIG",
+    "DEFAULT_BETTERLEAKS_CONFIG",
     "SecretMaskGuardrailConfigModel",
 ]
 
-# Default ceiling on the joined text handed to gitleaks. Measured on an
-# i7-14700F with gitleaks 8.30.1: 22 KB costs ~35 ms and 1 MB costs ~134 ms,
+# Default ceiling on the joined text handed to betterleaks. Measured on an
+# i7-14700F with betterleaks 8.30.1: 22 KB costs ~35 ms and 1 MB costs ~134 ms,
 # and the process spawn dominates. 256 KB keeps the cold path near the 22 KB
 # figure instead of scaling toward the 1 MB one.
 DEFAULT_MAX_SCAN_BYTES = 262144
@@ -31,9 +31,9 @@ DEFAULT_MAX_SCAN_BYTES = 262144
 # `_MAX_FIRST_SSE_FRAME_BYTES`.
 DEFAULT_MAX_STREAM_BUFFER_BYTES = 65536
 
-DEFAULT_GITLEAKS_TIMEOUT_SECONDS = 5.0
+DEFAULT_BETTERLEAKS_TIMEOUT_SECONDS = 5.0
 
-DEFAULT_GITLEAKS_CONFIG = "gitleaks"
+DEFAULT_BETTERLEAKS_CONFIG = "betterleaks"
 
 
 class SecretMaskGuardrailConfigModel(GuardrailConfigModel):  # type: ignore[misc,unsupported-base]
@@ -68,7 +68,7 @@ class SecretMaskGuardrailConfigModel(GuardrailConfigModel):  # type: ignore[misc
     deny_rule_ids: list[str] = Field(
         default_factory=list,
         description=(
-            "gitleaks rule IDs that are never masked, only blocked. Intended for "
+            "betterleaks rule IDs that are never masked, only blocked. Intended for "
             "'private-key': a leaked private key has no legitimate reason to cross a proxy."
         ),
     )
@@ -79,25 +79,25 @@ class SecretMaskGuardrailConfigModel(GuardrailConfigModel):  # type: ignore[misc
             "None means every route the guardrail is attached to."
         ),
     )
-    gitleaks_binary: str = Field(
-        default="gitleaks",
+    betterleaks_binary: str = Field(
+        default="betterleaks",
         description=(
-            "Path or name of the gitleaks binary. Resolved in order: this value, the "
-            "GITLEAKS_BINARY environment variable, then the nix-store path recorded at build time."
+            "Path or name of the betterleaks binary. Resolved in order: this value, the "
+            "BETTERLEAKS_BINARY environment variable, then the nix-store path recorded at build time."
         ),
     )
-    gitleaks_config: str | None = Field(
+    betterleaks_config: str | None = Field(
         default=None,
-        description="Path to a gitleaks TOML config. None uses the config bundled with the package.",
+        description="Path to a betterleaks TOML config. None uses the config bundled with the package.",
     )
-    gitleaks_timeout_seconds: float = Field(
-        default=DEFAULT_GITLEAKS_TIMEOUT_SECONDS,
+    betterleaks_timeout_seconds: float = Field(
+        default=DEFAULT_BETTERLEAKS_TIMEOUT_SECONDS,
         description="Per-scan timeout. On expiry the guardrail follows scan_timeout_behavior.",
     )
     scan_timeout_behavior: Literal["open", "closed"] = Field(
         default="closed",
         description=(
-            "'closed' blocks when gitleaks cannot produce a trustworthy verdict (missing binary, "
+            "'closed' blocks when betterleaks cannot produce a trustworthy verdict (missing binary, "
             "timeout, malformed report, secrets surviving a mask). 'open' forwards untouched. "
             "Closed is the default: an absent scanner is otherwise silent."
         ),

@@ -1,8 +1,8 @@
-"""End-to-end masking against a real gitleaks binary.
+"""End-to-end masking against a real betterleaks binary.
 
 Skipped when no binary is present so the default suite stays runnable. These
 cover what the fake-scanner tests structurally cannot: whether the bundled
-gitleaks.toml actually matches, and whether the allowlist reaches the real
+betterleaks.toml actually matches, and whether the allowlist reaches the real
 pipeline instead of only its own unit tests.
 """
 
@@ -16,11 +16,14 @@ import pytest
 
 from litellm_guardrail_secret_mask.guardrail import SecretMaskGuardrail
 
+# Syntactically valid test values, not real credentials.
 SAMPLE_SECRET = "sk-proj-XPrOtQ98B4Zu5vIEeUQGJxYsWb7TAC61GwXd"
+AWS_KEY = "AKIA3SDFGBHJUYTREWQ2"
+GITHUB_TOKEN = "ghp_9pQrStUvWxYz1234567890abcdefghijklmn"
 
 pytestmark = pytest.mark.skipif(
-    shutil.which("gitleaks") is None and not os.environ.get("GITLEAKS_BINARY"),
-    reason="gitleaks binary not installed",
+    shutil.which("betterleaks") is None and not os.environ.get("BETTERLEAKS_BINARY"),
+    reason="betterleaks binary not installed",
 )
 
 
@@ -45,10 +48,8 @@ def test_real_detection_masks_secret() -> None:
 
 def test_real_scan_detects_aws_and_github_tokens() -> None:
     """The bundled ruleset, not just the generic one, must actually fire."""
-    assert "AKIAIOSFODNN7EXAMPLE" not in mask_via_hook("aws AKIAIOSFODNN7EXAMPLE")
-    assert "ghp_16C7e42F292c6912E7710c838347Ae178B4a" not in mask_via_hook(
-        "github ghp_16C7e42F292c6912E7710c838347Ae178B4a"
-    )
+    assert AWS_KEY not in mask_via_hook(f"aws {AWS_KEY}")
+    assert GITHUB_TOKEN not in mask_via_hook(f"github {GITHUB_TOKEN}")
 
 
 @pytest.mark.parametrize(
