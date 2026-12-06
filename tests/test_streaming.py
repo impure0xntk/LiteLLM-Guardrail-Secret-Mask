@@ -71,6 +71,49 @@ async def test_trailing_text_without_newline_is_masked() -> None:
     assert scanner_guardrail.calls  # a scan happened for the unterminated tail
 
 
+async def test_trailing_frame_without_newline_is_delivered_masked() -> None:
+    """The unterminated tail must reach the client masked, not be dropped."""
+    guardrail = build_guardrail(scanner=FakeScanner((make_finding(),)))
+    data = chat_request("hello")
+    out = await _collect(guardrail, chunks(f"tail {SAMPLE_SECRET}"), data)
+    text = "".join(c.choices[0].delta.content for c in out)
+    assert SAMPLE_SECRET not in text
+    assert text == "tail [REDACTED:generic-api-key]"
+
+
+async def test_clean_trailing_frame_without_newline_is_delivered() -> None:
+    """No finding: the tail still arrives, carried by a copy of its chunk."""
+    guardrail = build_guardrail(scanner=FakeScanner(()))
+    data = chat_request("hello")
+    out = await _collect(guardrail, chunks("tail text"), data)
+    text = "".join(c.choices[0].delta.content for c in out)
+    assert text == "tail text"
+
+
+async def test_trailing_frame_across_chunks_is_delivered_masked() -> None:
+    """A tail split across chunks arrives whole on the copied carrier."""
+    guardrail = build_guardrail(scanner=FakeScanner((make_finding(),)))
+    data = chat_request("hello")
+    head, tail = SAMPLE_SECRET[:9], SAMPLE_SECRET[9:]
+    out = await _collect(guardrail, chunks(head, tail), data)
+    text = "".join(c.choices[0].delta.content for c in out)
+    assert SAMPLE_SECRET not in text
+    assert "[REDACTED:generic-api-key]" in text
+
+
+async def test_trailing_frame_verify_failure_still_blocks() -> None:
+    """Delivering the tail must not soften verify: a surviving secret blocks."""
+    from litellm.exceptions import GuardrailRaisedException
+
+    guardrail = build_guardrail(
+        scanner=FakeScanner((make_finding(),), verify_findings=(make_finding(),)),
+        verify_after_mask=True,
+    )
+    data = chat_request("hello")
+    with pytest.raises(GuardrailRaisedException):
+        await _collect(guardrail, chunks(f"tail {SAMPLE_SECRET}"), data)
+
+
 async def _collect(guardrail, stream, data) -> list:
     return [
         c

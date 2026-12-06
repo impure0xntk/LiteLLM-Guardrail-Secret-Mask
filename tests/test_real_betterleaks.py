@@ -15,6 +15,7 @@ import shutil
 import pytest
 
 from litellm_guardrail_secret_mask.guardrail import SecretMaskGuardrail
+from litellm_guardrail_secret_mask.scanner import SecretScanner
 
 # Syntactically valid test values, not real credentials.
 SAMPLE_SECRET = "sk-proj-XPrOtQ98B4Zu5vIEeUQGJxYsWb7TAC61GwXd"
@@ -65,6 +66,51 @@ def test_real_masks_internal_addresses_and_domain() -> None:
     for secret in ("10.0.0.1", "192.168.10.1", "172.20.10.1", "vpn-bot.ntkinstance.dpdns.org"):
         assert secret not in masked
     assert masked.count("[REDACTED:") == 4
+
+
+def test_real_masks_ipv4_after_multibyte_prefix() -> None:
+    """betterleaks columns are byte offsets; a Japanese prefix must not shift the mask.
+
+    Regression: the v1 StartColumn/EndColumn were read as character offsets,
+    so a multibyte prefix moved the splice off the secret, the finding was
+    silently dropped, and verify blocked the whole response.
+    """
+    masked = mask_via_hook("アドレスは10.0.0.1です")
+    assert "10.0.0.1" not in masked
+    assert "[REDACTED:private-ipv4]" in masked
+
+
+def test_real_masks_domain_after_multibyte_prefix() -> None:
+    masked = mask_via_hook("パスワード vpn-bot.ntkinstance.dpdns.org")
+    assert "ntkinstance.dpdns.org" not in masked
+
+
+def test_real_masks_secret_on_later_line_after_multibyte_prefix() -> None:
+    """v1 columns are line-relative: a secret on line 2 sits at a small column."""
+    masked = mask_via_hook(f"1行目です\nアドレスは{SAMPLE_SECRET}です")
+    assert SAMPLE_SECRET not in masked
+    assert "[REDACTED:" in masked
+
+
+def test_real_scanner_positions_finding_inside_multibyte_line() -> None:
+    """The converted offsets must slice the secret out of the scanned text."""
+    text = "あい sk-abcd1234 y"
+    findings = SecretScanner.parse_report(
+        [
+            {
+                "RuleID": "x",
+                "Secret": "sk-abcd1234",
+                "Fingerprint": "1",
+                "StartLine": 1,
+                "EndLine": 1,
+                "StartColumn": 8,
+                "EndColumn": 18,
+            }
+        ],
+        scanned_text=text,
+    )
+    assert len(findings) == 1
+    assert text[findings[0].start : findings[0].end] == "sk-abcd1234"
 
 
 def test_real_masks_ipv6() -> None:

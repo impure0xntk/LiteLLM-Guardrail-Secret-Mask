@@ -766,6 +766,7 @@ class SecretMaskGuardrail(CustomGuardrail):
         request_id = self._request_id(request_data)
         existing = self._metadata_tokens(request_data)
         buffer: list[str] = []
+        last_text_chunk: Any = None
 
         async for chunk in response:
             text = _chunk_text(chunk)
@@ -775,10 +776,12 @@ class SecretMaskGuardrail(CustomGuardrail):
                 for flushed in await self._flush(buffer, chunk, request_data, request_id, existing):
                     yield flushed
                 buffer = []
+                last_text_chunk = None
                 yield chunk
                 continue
 
             buffer.append(text)
+            last_text_chunk = chunk
             buffered = sum(len(part) for part in buffer)
             frame_complete = text.endswith("\n")
             if not frame_complete and buffered >= self.max_stream_buffer_bytes:
@@ -796,12 +799,31 @@ class SecretMaskGuardrail(CustomGuardrail):
             for flushed in await self._flush(buffer, chunk, request_data, request_id, existing):
                 yield flushed
             buffer = []
+            last_text_chunk = None
 
         if buffer:
-            # Trailing text without a frame terminator: mask it rather than
-            # dropping the tail of the response.
-            for flushed in await self._flush(buffer, None, request_data, request_id, existing):
-                yield flushed
+            # Trailing text without a frame terminator: mask it and deliver it
+            # rather than dropping the tail of the response. The last text
+            # chunk is the carrier template for the masked copy; see
+            # _chunk_with_text. A verify failure still propagates as a block,
+            # exactly as on a frame boundary.
+            tail = (
+                _chunk_with_text(last_text_chunk, "".join(buffer))
+                if last_text_chunk is not None
+                else None
+            )
+            if tail is not None:
+                for flushed in await self._flush(buffer, tail, request_data, request_id, existing):
+                    yield flushed
+            else:
+                # No usable carrier: still scan and verify so a failed mask
+                # blocks instead of silently forwarding the tail.
+                await self._mask_texts(
+                    ["".join(buffer)],
+                    direction="output",
+                    request_id=request_id,
+                    existing_tokens=existing,
+                )
 
     async def _flush(
         self,
@@ -811,7 +833,14 @@ class SecretMaskGuardrail(CustomGuardrail):
         request_id: str,
         existing: Mapping[str, str],
     ) -> list[Any]:
-        """Mask buffered text and return chunks carrying the masked content."""
+        """Mask buffered text and return chunks carrying the masked content.
+
+        ``chunk`` is the carrier for the masked text: the chunk that ended the
+        frame, or a copy of the last text chunk for an unterminated tail.
+        A ``None`` carrier (no text chunk was ever seen) has nowhere to put
+        the text, so nothing is yielded; the scan and verify still ran, so a
+        failure has already blocked above.
+        """
         if not buffer:
             return []
         joined = "".join(buffer)
@@ -851,6 +880,45 @@ def _chunk_text(chunk: Any) -> str | None:
         if isinstance(text, str):
             return text
     return None
+
+
+def _chunk_with_text(template: Any, text: str) -> Any:
+    """Return a chunk like ``template`` carrying ``text`` as its delta.
+
+    Used for the unterminated streaming tail, whose text has no chunk of its
+    own left to mutate: the last text chunk is the template and a deep copy
+    keeps the already-yielded original untouched. Strings are immutable, so
+    the text itself is the chunk. Returns None when the template cannot be
+    copied, leaving the caller to drop the tail rather than emit a malformed
+    frame.
+    """
+    if isinstance(template, str):
+        return text
+    if template is None:
+        return None
+    copied = _copy_chunk(template)
+    if copied is None:
+        return None
+    _set_chunk_text(copied, text)
+    if _chunk_text(copied) != text:
+        return None
+    return copied
+
+
+def _copy_chunk(chunk: Any) -> Any:
+    """Best-effort deep copy of a streaming chunk, or None when it cannot be."""
+    model_copy = getattr(chunk, "model_copy", None)
+    if callable(model_copy):
+        try:
+            return model_copy(deep=True)
+        except Exception:  # pragma: no cover - exotic chunk shapes
+            pass
+    try:
+        import copy
+
+        return copy.deepcopy(chunk)
+    except Exception:  # pragma: no cover - exotic chunk shapes
+        return None
 
 
 def _set_chunk_text(chunk: Any, masked: str) -> None:

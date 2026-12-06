@@ -73,6 +73,23 @@ def test_detection_reports_offsets_into_the_scanned_text() -> None:
     assert text[start:end] == SAMPLE_SECRET
 
 
+def test_detection_reports_offsets_after_multibyte_prefix() -> None:
+    """v1 columns are byte offsets; the position must still slice the secret."""
+    text = f"あい {SAMPLE_SECRET} y"
+    findings = asyncio.run(_scan("findings", text, MOCK_BETTERLEAKS_SECRET=SAMPLE_SECRET))
+    assert len(findings) == 1
+    assert text[findings[0].start : findings[0].end] == SAMPLE_SECRET
+
+
+def test_detection_reports_offsets_on_later_line() -> None:
+    """v1 columns are line-relative, so line 2 positions must include line 1."""
+    text = f"first line\nsecond {SAMPLE_SECRET}"
+    findings = asyncio.run(_scan("findings", text, MOCK_BETTERLEAKS_SECRET=SAMPLE_SECRET))
+    assert len(findings) == 1
+    assert text[findings[0].start : findings[0].end] == SAMPLE_SECRET
+    assert findings[0].line == 2
+
+
 def test_detection_keeps_original_secret() -> None:
     """No --redact flag exists any more, so Secret always carries the value."""
     findings = asyncio.run(

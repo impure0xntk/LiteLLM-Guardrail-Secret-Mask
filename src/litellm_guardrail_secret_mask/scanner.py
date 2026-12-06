@@ -21,6 +21,9 @@ Contract verified against betterleaks 1.10.1 (nixpkgs) and 2.0.0-rc.17:
   ``REDACTED``, which destroys both the value and the line the value sat on.
   Without it the report carries ``Secret`` (what to remove) and
   ``StartColumn``/``EndColumn`` (where), which is all the replacement needs.
+  The v1 columns are 1-based UTF-8 byte offsets within their line, not
+  character offsets, so :meth:`parse_report` converts them against the scanned
+  text before a finding is positioned.
 """
 
 from __future__ import annotations
@@ -97,6 +100,52 @@ def _v2_fingerprint(entry: Mapping[str, Any]) -> Any:
     if isinstance(match, Mapping):
         return match.get("fingerprint")
     return None
+
+
+def _v1_char_range(
+    scanned_bytes: bytes,
+    line_byte_starts: tuple[int, ...],
+    *,
+    secret: str,
+    start_line: int | None,
+    start_column: int | None,
+    end_line: int | None,
+    end_column: int | None,
+) -> tuple[int, int]:
+    """Convert v1 line-relative byte columns to character offsets.
+
+    ``start_column``/``end_column`` are 1-based byte positions within their
+    line (end inclusive), relative to a UTF-8 encoding of the scanned text.
+    Returns ``(-1, -1)`` when the columns do not slice the secret out of that
+    text: a position that cannot be trusted stays unpositioned rather than
+    being guessed at.
+    """
+    if end_line is None:
+        end_line = start_line
+    if (
+        start_line is None
+        or start_column is None
+        or end_line is None
+        or end_column is None
+        or start_line < 1
+        or start_column < 1
+        or end_line < start_line
+        or end_column < start_column
+        or end_line > len(line_byte_starts)
+    ):
+        return -1, -1
+    byte_start = line_byte_starts[start_line - 1] + (start_column - 1)
+    byte_end = line_byte_starts[end_line - 1] + end_column
+    if byte_end < byte_start or byte_end > len(scanned_bytes):
+        return -1, -1
+    try:
+        fragment = scanned_bytes[byte_start:byte_end].decode("utf-8")
+        char_start = len(scanned_bytes[:byte_start].decode("utf-8"))
+    except UnicodeDecodeError:
+        return -1, -1
+    if fragment != secret:
+        return -1, -1
+    return char_start, char_start + len(fragment)
 
 
 class ScanError(RuntimeError):
@@ -314,7 +363,9 @@ class SecretScanner:
             return cached
 
         report = await self._run_betterleaks(text)
-        findings = self.parse_report(report, min_secret_length=self.min_secret_length)
+        findings = self.parse_report(
+            report, scanned_text=text, min_secret_length=self.min_secret_length
+        )
 
         if findings:
             self._positive_cache[digest] = findings
@@ -390,6 +441,7 @@ class SecretScanner:
     def parse_report(
         report: Any,
         *,
+        scanned_text: str | None = None,
         min_secret_length: int = 4,
     ) -> tuple[Finding, ...]:
         """Reduce a betterleaks report to positioned findings.
@@ -403,6 +455,12 @@ class SecretScanner:
         malformed. Findings without a usable secret or position are dropped: the
         caller replaces by offset, and an offset it cannot trust is worse than a
         finding it never saw, because the verification pass would still block.
+
+        ``scanned_text`` is the exact string handed to betterleaks. The v1
+        reporter writes line-relative byte columns, so without it (hand-built
+        reports in tests) a v1 finding comes back unpositioned; :meth:`scan`
+        always passes it. v2 offsets are already whole-target character
+        offsets and need no conversion.
         """
         if report is None:
             return ()
@@ -426,6 +484,14 @@ class SecretScanner:
 
         findings: list[Finding] = []
         seen: set[tuple[str, int, int]] = set()
+        # Byte offset of each line start in the scanned text, computed once so
+        # every v1 finding converts against the same table.
+        scanned_bytes = scanned_text.encode("utf-8") if scanned_text is not None else None
+        line_byte_starts: tuple[int, ...] = ()
+        if scanned_bytes is not None:
+            starts = [0]
+            starts.extend(index + 1 for index, byte in enumerate(scanned_bytes) if byte == 0x0A)
+            line_byte_starts = tuple(starts)
         for entry in entries:
             if not isinstance(entry, Mapping):
                 continue
@@ -446,15 +512,26 @@ class SecretScanner:
                 secret = entry.get("Secret")
                 rule_id = entry.get("RuleID")
                 fingerprint = entry.get("Fingerprint")
-                # v1 columns are 1-based and inclusive at both ends, so
-                # StartColumn shifts to a 0-based start and EndColumn is
-                # already the exclusive end it looks like.
-                start = _as_int(entry.get("StartColumn"))
-                end = _as_int(entry.get("EndColumn"))
+                # v1 columns are 1-based byte offsets within their line and
+                # inclusive at both ends. They are not offsets into the joined
+                # target, and a non-ASCII prefix makes byte and character
+                # positions disagree, so the conversion needs the scanned
+                # text; see _v1_char_range.
+                start_column = _as_int(entry.get("StartColumn"))
+                end_column = _as_int(entry.get("EndColumn"))
                 line = _as_int(entry.get("StartLine"))
-                column = start
-                if start is not None and start >= 1:
-                    start = start - 1
+                column = start_column
+                start = end = -1
+                if scanned_bytes is not None and isinstance(secret, str) and secret:
+                    start, end = _v1_char_range(
+                        scanned_bytes,
+                        line_byte_starts,
+                        secret=secret,
+                        start_line=line,
+                        start_column=start_column,
+                        end_line=_as_int(entry.get("EndLine")),
+                        end_column=end_column,
+                    )
             if not isinstance(secret, str) or not secret:
                 continue  # Empty match would replace between every character.
             if len(secret) < min_secret_length:

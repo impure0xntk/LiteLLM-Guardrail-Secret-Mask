@@ -66,17 +66,27 @@ def main(argv: list[str]) -> int:
     if MODE == "findings":
         secret = os.environ.get("MOCK_BETTERLEAKS_SECRET", "")
         rule = os.environ.get("MOCK_BETTERLEAKS_RULE", "generic-api-key")
-        # Mirror the real v1 report shape: columns are 1-based and EndColumn is
-        # the last character of the match, inclusive.
-        column = source.find(secret) + 1 if secret else 0
+        # Mirror the real v1 report shape: columns are 1-based byte offsets
+        # within their line, EndColumn inclusive. A multibyte prefix before the
+        # secret therefore pushes the columns past its character offset.
+        source_bytes = source.encode("utf-8")
+        secret_bytes = secret.encode("utf-8")
+        byte_index = source_bytes.find(secret_bytes) if secret else -1
+        if byte_index >= 0:
+            line_start = source_bytes.rfind(b"\n", 0, byte_index) + 1
+            column = byte_index - line_start + 1
+            line = source_bytes[:byte_index].count(b"\n") + 1
+        else:
+            column = 0
+            line = 1
         findings.append(
             {
                 "RuleID": rule,
                 "Description": "mock finding",
-                "StartLine": 1,
-                "EndLine": 1,
+                "StartLine": line,
+                "EndLine": line,
                 "StartColumn": column,
-                "EndColumn": column + len(secret) - 1,
+                "EndColumn": column + len(secret_bytes) - 1,
                 "Match": secret,
                 "Secret": secret,
                 "File": "",
