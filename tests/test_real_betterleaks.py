@@ -53,7 +53,7 @@ def test_real_detection_keeps_surrounding_text() -> None:
     assert masked == "before [REDACTED:openai-api-key] after"
 
 
-MIXED = "10.0.0.1 192.168.10.1 172.20.10.1 vpn-bot.ntkinstance.dpdns.org"
+MIXED = "10.0.0.1 192.168.10.1 172.20.10.1 vpn-bot.example.com"
 
 
 def test_real_masks_internal_addresses_and_domain() -> None:
@@ -63,9 +63,83 @@ def test_real_masks_internal_addresses_and_domain() -> None:
     Python layer must not drop text a rule targets before betterleaks sees it.
     """
     masked = mask_via_hook(MIXED)
-    for secret in ("10.0.0.1", "192.168.10.1", "172.20.10.1", "vpn-bot.ntkinstance.dpdns.org"):
+    for secret in ("10.0.0.1", "192.168.10.1", "172.20.10.1", "vpn-bot.example.com"):
         assert secret not in masked
     assert masked.count("[REDACTED:") == 4
+
+
+MULTIPLE_SECRETS = (
+    "aws=[REDACTED:AWS key] github=[REDACTED:API key param] office=10.0.0.1 server=vpn-bot.example.com"
+)
+
+
+def test_real_masks_multiple_distinct_secrets_in_one_prompt() -> None:
+    """Every distinct secret in one prompt is redacted by the real scanner.
+
+    The bundled ruleset reports several findings for one joined scan target;
+    each must splice to its own placeholder and none may survive, including
+    the ones after the first. The values are the shapes the existing suite
+    already proves the bundled rules match: an AWS access key id, a GitHub
+    token, a private IPv4 address and the internal domain.
+    """
+    masked = mask_via_hook(MULTIPLE_SECRETS)
+    for secret in (
+        AWS_KEY,
+        GITHUB_TOKEN,
+        "10.0.0.1",
+        "vpn-bot.example.com",
+    ):
+        assert secret not in masked
+    assert "[REDACTED:" in masked
+    assert masked.count("[REDACTED:") == 4
+    assert masked.startswith("aws=")
+    assert " office=" in masked
+
+
+MULTILINE_MULTIBYTE_PROMPT = (
+    "接続情報です。\n"
+    f"日本語: OpenAIキーは{SAMPLE_SECRET}です。\n"
+    f"GitHubトークンは{GITHUB_TOKEN}で、社内アドレスは10.0.0.1です。\n"
+    f"サーバーはvpn-bot.example.comです。AWSキーは{AWS_KEY}です。\n"
+)
+
+
+def test_real_masks_multibyte_multiline_multiple_secrets() -> None:
+    """Multibyte prefixes, multiple secrets and multiple lines together.
+
+    Regression combination for the byte-column bug: the v1 columns are
+    line-relative UTF-8 byte offsets, so a Japanese prefix on line 2 shifts
+    every later byte column past its character offset. With five findings
+    spread over three lines, a character-offset reading splices each one off
+    its secret (or drops it) and verify then blocks the whole prompt. The
+    hook is called directly, so a GuardrailRaisedException fails the test.
+
+    Expected placeholders are named by the rule that fired; surrounding
+    Japanese text and line breaks must survive unchanged.
+    """
+    masked = mask_via_hook(MULTILINE_MULTIBYTE_PROMPT)
+    for secret in (
+        SAMPLE_SECRET,
+        GITHUB_TOKEN,
+        AWS_KEY,
+        "10.0.0.1",
+        "vpn-bot.example.com",
+    ):
+        assert secret not in masked
+    assert masked.count("[REDACTED:") == 5
+    assert "[REDACTED:openai-api-key]" in masked
+    assert "[REDACTED:github-pat]" in masked
+    assert "[REDACTED:private-ipv4]" in masked
+    assert "[REDACTED:internal-domain]" in masked
+    assert "[REDACTED:aws-access-token]" in masked
+    lines = masked.splitlines()
+    assert len(lines) == 4
+    assert lines[0] == "接続情報です。"
+    assert lines[1].startswith("日本語: OpenAIキーは")
+    assert lines[1].endswith("です。")
+    assert "社内アドレスは" in lines[2]
+    assert lines[3].startswith("サーバーは")
+    assert "AWSキーは" in lines[3]
 
 
 def test_real_masks_ipv4_after_multibyte_prefix() -> None:
@@ -110,8 +184,8 @@ def test_real_streaming_masks_iblock_after_multibyte_prefix() -> None:
 
 
 def test_real_masks_domain_after_multibyte_prefix() -> None:
-    masked = mask_via_hook("パスワード vpn-bot.ntkinstance.dpdns.org")
-    assert "ntkinstance.dpdns.org" not in masked
+    masked = mask_via_hook("パスワード vpn-bot.example.com")
+    assert "example.com" not in masked
 
 
 def test_real_masks_secret_on_later_line_after_multibyte_prefix() -> None:

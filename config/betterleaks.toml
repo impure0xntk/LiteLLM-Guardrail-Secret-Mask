@@ -193,5 +193,5 @@ keywords = ["fd", "fe80", "::1"]
 [[rules]]
 id = "internal-domain"
 description = "Detected an internal hostname"
-regex = '''(?i)(?:[a-z0-9-]+[.])*ntkinstance[.]dpdns[.]org'''
-keywords = ["ntkinstance"]
+regex = '''(?i)(?:[a-z0-9-]+[.])*example[.]com'''
+keywords = ["example.com"]

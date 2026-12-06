@@ -114,7 +114,7 @@ the regex must use `''...''` for the same reason.
 ### Keyword matching is betterleaks' job
 
 The guardrail keeps no keyword prefilter. A text a custom rule targets reaches
-betterleaks regardless of its shape, so `keywords = ["ntkinstance.dpdns.org"]`
+betterleaks regardless of its shape, so `keywords = ["example.com"]`
 in a custom rule is the only place keywords need declaring. The only pre-scan
 gate left is `min_secret_length`, which drops text too short for any rule to
 match.

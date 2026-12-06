@@ -286,11 +286,11 @@ def test_bare_domain_reaches_betterleaks(tmp_path: Path) -> None:
     raises missing_binary rather than silently returning ().
     """
     config = tmp_path / "custom.toml"
-    config.write_text('[[rules]]\nid = "domain"\nregex = \'[a-z.]+\'\nkeywords = ["ntkinstance.dpdns.org"]\n')
+    config.write_text('[[rules]]\nid = "domain"\nregex = \'[a-z.]+\'\nkeywords = ["example.com"]\n')
     scanner = mock_scanner(config_path=str(config))
     scanner.binary = "/nonexistent/betterleaks"
     with pytest.raises(ScanError) as excinfo:
-        asyncio.run(scanner.scan("vpn-bot.ntkinstance.dpdns.org"))
+        asyncio.run(scanner.scan("vpn-bot.example.com"))
     assert excinfo.value.kind == "missing_binary"
 
 

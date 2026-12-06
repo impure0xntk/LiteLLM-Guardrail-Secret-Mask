@@ -51,6 +51,39 @@ async def test_masks_every_message_in_one_scan() -> None:
     assert len(scanner.calls) == 1
 
 
+async def test_masks_multiple_distinct_secrets_in_one_prompt() -> None:
+    """Every secret in a single prompt is redacted, each with its own rule.
+
+    The values repeat shapes the default scanner reports together: an API key,
+    a second key value, and a bare IPv4 address. Offsets are rebased onto the
+    joined scan target first (as the real scanner reports them), so this also
+    pins the per-message splice against shifted positions.
+    """
+    first = f"openai {SAMPLE_SECRET}"
+    second = f"github {SECOND_SECRET} office 10.0.0.1"
+    joined = f"{first}\n{second}"
+    scanner = FakeScanner(
+        (
+            positioned_finding(joined, SAMPLE_SECRET, "openai-api-key"),
+            positioned_finding(joined, SECOND_SECRET, "github-pat"),
+            positioned_finding(joined, "10.0.0.1", "private-ipv4"),
+        )
+    )
+    guardrail = build_guardrail(scanner=scanner, verify_after_mask=True)
+    data = chat_request("first message")
+    data["messages"] = [
+        {"role": "system", "content": first},
+        {"role": "user", "content": second},
+    ]
+    await guardrail.async_pre_call_hook(user_api_key_dict=None, cache=None, data=data)
+    assert data["messages"][0]["content"] == "openai [REDACTED:openai-api-key]"
+    assert data["messages"][1]["content"] == ("github [REDACTED:github-pat] office [REDACTED:private-ipv4]")
+    joined_out = "\n".join(message["content"] for message in data["messages"])
+    for secret in (SAMPLE_SECRET, SECOND_SECRET, "10.0.0.1"):
+        assert secret not in joined_out
+    assert joined_out.count("[REDACTED:") == 3
+
+
 async def test_masks_text_parts_only() -> None:
     """image_url parts must be left alone: replacement corrupts base64."""
     guardrail = build_guardrail(scanner=FakeScanner((make_finding(),)))
@@ -240,7 +273,7 @@ async def test_domain_only_rule_text_is_masked() -> None:
     The guardrail keeps no keyword prefilter, so a bare domain that only a
     config-declared rule targets is scanned and spliced.
     """
-    text = "vpn-bot.ntkinstance.dpdns.org"
+    text = "vpn-bot.example.com"
     scanner = FakeScanner((positioned_finding(text, text, "internal-domain"),))
     guardrail = build_guardrail(scanner=scanner, token_mode="irreversible")
     data = chat_request(text)

@@ -44,14 +44,92 @@ def test_splice_keeps_surrounding_text() -> None:
 
 def test_every_occurrence_reported_is_replaced() -> None:
     """Four findings on one line produce four placeholders, not one."""
-    text = "10.0.0.1 192.168.10.1 172.20.10.1 vpn-bot.ntkinstance.dpdns.org"
-    secrets = ["10.0.0.1", "192.168.10.1", "172.20.10.1", "vpn-bot.ntkinstance.dpdns.org"]
+    text = "10.0.0.1 192.168.10.1 172.20.10.1 vpn-bot.example.com"
+    secrets = ["10.0.0.1", "192.168.10.1", "172.20.10.1", "vpn-bot.example.com"]
     findings = [positioned(text, secret, "private-ipv4") for secret in secrets]
     result = mask_text(text, findings)
     assert result.replacements == 4
     for secret in secrets:
         assert secret not in result.text
     assert result.text.count("[REDACTED:private-ipv4]") == 4
+
+
+def test_multiple_distinct_secrets_all_replaced() -> None:
+    """Distinct secrets in one prompt each become their own placeholder.
+
+    Findings arrive reversed; an offset splice that applied them left to right
+    would shift the later spans and leave a survivor. The surviving text
+    between them must stay byte-for-byte intact. Each finding is positioned
+    with ``text.index(secret, cursor)`` rather than ``text.index(secret)``:
+    the local ``positioned`` helper finds the first occurrence, so reusing
+    one helper value twice would hand both findings the first span.
+    """
+    secrets = [
+        ("[REDACTED:API key param]", "openai-api-key"),
+        ("[REDACTED:API key param]", "github-pat"),
+        ("10.0.0.1", "private-ipv4"),
+        ("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "aws-secret-key"),
+        ("vpn-bot.example.com", "internal-domain"),
+    ]
+    text = " | ".join(secret for secret, _ in secrets)
+    findings: list[Finding] = []
+    cursor = 0
+    for secret, rule in secrets:
+        start = text.index(secret, cursor)
+        findings.append(
+            Finding(rule_id=rule, secret=secret, fingerprint="fp", start=start, end=start + len(secret))
+        )
+        cursor = start + len(secret)
+    findings.reverse()
+    result = mask_text(text, findings)
+    expected = " | ".join(f"[REDACTED:{rule}]" for _, rule in secrets)
+    assert result.text == expected
+    assert result.replacements == len(secrets)
+    for secret, _ in secrets:
+        assert secret not in result.text
+
+
+def test_multibyte_multiline_multiple_secrets_all_replaced() -> None:
+    """Multibyte prefixes, three lines and five secrets in one text.
+
+    Character offsets are computed over the decoded text, so a finding on
+    line 3 starts after every multibyte character on lines 1-2. Findings
+    arrive reversed; the splice must still land each placeholder on its own
+    secret and leave the Japanese text and line breaks untouched.
+    """
+    secrets = [
+        ("[REDACTED:API key param]", "openai-api-key"),
+        ("[REDACTED:API key param]", "github-pat"),
+        ("10.0.0.1", "private-ipv4"),
+        ("vpn-bot.example.com", "internal-domain"),
+        ("[REDACTED:AWS key]", "aws-access-token"),
+    ]
+    text = (
+        "接続情報です。\n"
+        f"日本語: OpenAIキーは{secrets[0][0]}です。\n"
+        f"GitHubトークンは{secrets[1][0]}で、社内アドレスは{secrets[2][0]}です。\n"
+        f"サーバーは{secrets[3][0]}です。AWSキーは{secrets[4][0]}です。"
+    )
+    findings: list[Finding] = []
+    cursor = 0
+    for secret, rule in secrets:
+        start = text.index(secret, cursor)
+        findings.append(
+            Finding(rule_id=rule, secret=secret, fingerprint="fp", start=start, end=start + len(secret))
+        )
+        cursor = start + len(secret)
+    findings.reverse()
+    result = mask_text(text, findings)
+    expected = (
+        "接続情報です。\n"
+        "日本語: OpenAIキーは[REDACTED:openai-api-key]です。\n"
+        "GitHubトークンは[REDACTED:github-pat]で、社内アドレスは[REDACTED:private-ipv4]です。\n"
+        "サーバーは[REDACTED:internal-domain]です。AWSキーは[REDACTED:aws-access-token]です。"
+    )
+    assert result.text == expected
+    assert result.replacements == len(secrets)
+    for secret, _ in secrets:
+        assert secret not in result.text
 
 
 def test_repeated_value_replaced_only_where_reported() -> None:
