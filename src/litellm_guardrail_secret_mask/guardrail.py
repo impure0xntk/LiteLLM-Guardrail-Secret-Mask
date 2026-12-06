@@ -802,13 +802,20 @@ class SecretMaskGuardrail(CustomGuardrail):
         response: Any,
         request_data: dict,
     ) -> AsyncGenerator[Any]:
-        """Mask SSE chunks, holding text back until a frame boundary.
+        """Mask SSE chunks, holding text back until a flush boundary.
 
         A secret split across chunk boundaries is invisible to any per-chunk
         scan -- ``sk-proj-`` in one chunk and the tail in the next both slip
-        through. Buffering to the frame boundary closes that gap; when the
-        buffer outgrows the ceiling we block rather than flush text that may
+        through. Buffering to a boundary closes that gap; when the buffer
+        outgrows the ceiling we block rather than flush text that may
         contain a half-secret.
+
+        Boundaries are a newline-terminated chunk, a ``finish_reason``
+        chunk, and any non-text chunk (usage, tool-call deltas). Buffered
+        text is always delivered on a carrier copy whose ``finish_reason``
+        is None, before the boundary chunk: a client that has seen
+        ``finish_reason`` discards later text, so text riding the finish
+        chunk (or following it) reads downstream as an empty turn.
         """
         if (
             not isinstance(request_data, dict)
@@ -828,75 +835,91 @@ class SecretMaskGuardrail(CustomGuardrail):
         async for chunk in response:
             text = _chunk_text(chunk)
             if text is None:
-                # Non-text chunks (usage, role deltas, raw bytes) pass through;
-                # flushing first keeps ordering intact.
-                for flushed in await self._flush(buffer, chunk, request_data, request_id, existing):
-                    yield flushed
-                buffer = []
-                last_text_chunk = None
+                # Non-text chunks (usage, tool-call deltas, raw bytes) pass
+                # through, but buffered text goes first, on its own carrier:
+                # this chunk may carry finish_reason or tool calls and must
+                # not become the text carrier.
+                if buffer:
+                    for flushed in await self._flush(buffer, last_text_chunk, request_id, existing):
+                        yield flushed
+                    buffer = []
+                    last_text_chunk = None
                 yield chunk
                 continue
 
-            buffer.append(text)
-            last_text_chunk = chunk
+            if text:
+                buffer.append(text)
+                last_text_chunk = chunk
+
+            if _chunk_finish_reason(chunk) is not None:
+                # Final chunk: deliver buffered text -- including any text
+                # this chunk itself carried -- on a finish-free carrier
+                # first, then the finish chunk with its delta text stripped,
+                # so the raw tail never rides the terminator chunk.
+                if buffer:
+                    for flushed in await self._flush(buffer, last_text_chunk, request_id, existing):
+                        yield flushed
+                    buffer = []
+                    last_text_chunk = None
+                stripped = _chunk_without_text(chunk)
+                if stripped is None:
+                    logger.error(
+                        "secret_mask: %s cannot strip text from the finish chunk, blocking",
+                        request_id,
+                    )
+                    raise GuardrailRaisedException(
+                        guardrail_name=self.guardrail_name or GUARDRAIL_PROVIDER_NAME,
+                        status_code=500,
+                        message=(
+                            "Blocked by secret-mask guardrail: streaming text could not be "
+                            "delivered safely before the finish chunk."
+                        ),
+                    )
+                yield stripped
+                continue
+
+            if text.endswith("\n"):
+                for flushed in await self._flush(buffer, chunk, request_id, existing):
+                    yield flushed
+                buffer = []
+                last_text_chunk = None
+                continue
+
             buffered = sum(len(part) for part in buffer)
-            frame_complete = text.endswith("\n")
-            if not frame_complete and buffered >= self.max_stream_buffer_bytes:
+            if buffered >= self.max_stream_buffer_bytes:
                 # No boundary in sight and we are at the ceiling. Flushing would
                 # emit text that may hold a half-secret, and a per-chunk scan
                 # cannot see one, so hold the line and block instead.
                 logger.error(
-                    "secret_mask: %s stream buffer exceeded %d bytes without a frame boundary, blocking",
+                    "secret_mask: %s stream buffer exceeded %d bytes without a flush boundary, blocking",
                     request_id,
                     self.max_stream_buffer_bytes,
                 )
                 self._block("output", request_id)
-            if not frame_complete:
-                continue  # Wait for the rest of the frame.
-            for flushed in await self._flush(buffer, chunk, request_data, request_id, existing):
-                yield flushed
-            buffer = []
-            last_text_chunk = None
+            # No boundary yet: keep buffering.
 
         if buffer:
-            # Trailing text without a frame terminator: mask it and deliver it
-            # rather than dropping the tail of the response. The last text
-            # chunk is the carrier template for the masked copy; see
-            # _chunk_with_text. A verify survivor is remasked by value inside
-            # _flush, exactly as on a frame boundary.
-            tail = (
-                _chunk_with_text(last_text_chunk, "".join(buffer))
-                if last_text_chunk is not None
-                else None
-            )
-            if tail is not None:
-                for flushed in await self._flush(buffer, tail, request_data, request_id, existing):
-                    yield flushed
-            else:
-                # No usable carrier: still scan and verify so a failed mask
-                # blocks instead of silently forwarding the tail.
-                await self._mask_texts(
-                    ["".join(buffer)],
-                    direction="output",
-                    request_id=request_id,
-                    existing_tokens=existing,
-                )
+            # Trailing text without a terminator: mask it and deliver it on a
+            # finish-free carrier rather than dropping the tail of the
+            # response or letting it ride a chunk the client already closed.
+            for flushed in await self._flush(buffer, last_text_chunk, request_id, existing):
+                yield flushed
 
     async def _flush(
         self,
         buffer: list[str],
-        chunk: Any,
-        request_data: dict,
+        template: Any,
         request_id: str,
         existing: Mapping[str, str],
     ) -> list[Any]:
-        """Mask buffered text and return chunks carrying the masked content.
+        """Mask buffered text and return one finish-free carrier chunk.
 
-        ``chunk`` is the carrier for the masked text: the chunk that ended the
-        frame, or a copy of the last text chunk for an unterminated tail.
-        A ``None`` carrier (no text chunk was ever seen) has nowhere to put
-        the text, so nothing is yielded; the scan still ran, so an
-        unanswerable scan under fail-closed policy has already blocked above.
+        ``template`` is the last text chunk seen (its shape survives); the
+        chunk actually yielded is a copy with the masked text written onto a
+        choice whose ``finish_reason`` was cleared, so a client never has to
+        look past its terminator for the text. The scan always runs, even
+        with no usable template, so an unanswerable scan under fail-closed
+        policy still blocks.
         """
         if not buffer:
             return []
@@ -904,15 +927,19 @@ class SecretMaskGuardrail(CustomGuardrail):
         result = await self._mask_texts(
             [joined], direction="output", request_id=request_id, existing_tokens=existing
         )
-        if chunk is None:
-            return []
-        if not result.replacements:
-            return [chunk]
-        masked = result.texts.get(joined)
-        if masked is None:
-            return [chunk]
-        _set_chunk_text(chunk, masked)
-        return [chunk]
+        masked = result.texts.get(joined, joined)
+        carrier = _chunk_with_text(template, masked)
+        if carrier is None:
+            logger.error("secret_mask: %s cannot build a carrier for buffered text, blocking", request_id)
+            raise GuardrailRaisedException(
+                guardrail_name=self.guardrail_name or GUARDRAIL_PROVIDER_NAME,
+                status_code=500,
+                message=(
+                    "Blocked by secret-mask guardrail: streaming text could not be "
+                    "delivered safely."
+                ),
+            )
+        return [carrier]
 
 
 def _chunk_text(chunk: Any) -> str | None:
@@ -939,15 +966,57 @@ def _chunk_text(chunk: Any) -> str | None:
     return None
 
 
-def _chunk_with_text(template: Any, text: str) -> Any:
-    """Return a chunk like ``template`` carrying ``text`` as its delta.
+def _choices_of(chunk: Any) -> list[Any] | None:
+    """Best-effort choices list of a streaming chunk, or None."""
+    choices = getattr(chunk, "choices", None)
+    if choices is None and isinstance(chunk, Mapping):
+        choices = chunk.get("choices")
+    return choices if isinstance(choices, list) and choices else None
 
-    Used for the unterminated streaming tail, whose text has no chunk of its
-    own left to mutate: the last text chunk is the template and a deep copy
-    keeps the already-yielded original untouched. Strings are immutable, so
-    the text itself is the chunk. Returns None when the template cannot be
-    copied, leaving the caller to drop the tail rather than emit a malformed
-    frame.
+
+def _chunk_finish_reason(chunk: Any) -> str | None:
+    """Finish reason of a streaming chunk's first choice, or None."""
+    if isinstance(chunk, (bytes, bytearray, str)):
+        return None
+    choices = _choices_of(chunk)
+    if not choices:
+        return None
+    finish = getattr(choices[0], "finish_reason", None)
+    if finish is None and isinstance(choices[0], Mapping):
+        finish = choices[0].get("finish_reason")
+    return finish if isinstance(finish, str) and finish else None
+
+
+def _chunk_without_text(chunk: Any) -> Any:
+    """Copy of a finish chunk with its delta text stripped.
+
+    The text itself was already delivered masked on a carrier, so the finish
+    chunk must go out empty: carrying the raw delta would re-leak it, and a
+    client that stops reading at ``finish_reason`` would discard it anyway.
+    A copy keeps the upstream chunk untouched. Returns None when the copy
+    cannot be verified empty, so the caller blocks instead of forwarding a
+    malformed or leaking terminator.
+    """
+    if isinstance(chunk, str):
+        return ""
+    copied = _copy_chunk(chunk)
+    if copied is None:
+        return None
+    _set_chunk_text(copied, "")
+    if _chunk_text(copied) != "":
+        return None
+    return copied
+
+
+def _chunk_with_text(template: Any, text: str) -> Any:
+    """Return a finish-free chunk like ``template`` carrying ``text``.
+
+    The copy's ``finish_reason`` is cleared before the text is written: a
+    chunk that also signals the end of the turn is exactly where a client
+    stops looking for visible output. Strings are immutable, so the text
+    itself is the chunk. Returns None when the template cannot be copied or
+    the write cannot be verified, leaving the caller to block rather than
+    drop or re-leak the buffered text.
     """
     if isinstance(template, str):
         return text
@@ -956,10 +1025,26 @@ def _chunk_with_text(template: Any, text: str) -> Any:
     copied = _copy_chunk(template)
     if copied is None:
         return None
+    _clear_finish_reason(copied)
     _set_chunk_text(copied, text)
-    if _chunk_text(copied) != text:
+    if _chunk_text(copied) != text or _chunk_finish_reason(copied) is not None:
         return None
     return copied
+
+
+def _clear_finish_reason(chunk: Any) -> None:
+    """Clear ``finish_reason`` on a chunk copy so it can carry text."""
+    choices = _choices_of(chunk)
+    if not choices:
+        return
+    choice = choices[0]
+    try:
+        choice.finish_reason = None
+    except Exception:  # pragma: no cover - frozen choice model
+        if isinstance(choice, dict):
+            choice["finish_reason"] = None
+    if isinstance(choice, dict):
+        choice["finish_reason"] = None
 
 
 def _copy_chunk(chunk: Any) -> Any:
@@ -997,6 +1082,13 @@ def _set_chunk_text(chunk: Any, masked: str) -> None:
     except Exception:  # pragma: no cover - frozen pydantic model
         if isinstance(choices[0], dict):
             delta["content"] = masked
+            return
+        # litellm's Delta stores content in __pydantic_extra__ (extra='allow'),
+        # where plain attribute writes can be shadowed on readback; the dict
+        # is the storage model_dump and the attribute reader both consult.
+        extra = getattr(delta, "__pydantic_extra__", None)
+        if isinstance(extra, dict):
+            extra["content"] = masked
 
 
 def initialize_guardrail(

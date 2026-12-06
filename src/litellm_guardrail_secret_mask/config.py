@@ -119,8 +119,9 @@ class SecretMaskGuardrailConfigModel(GuardrailConfigModel):  # type: ignore[misc
     max_stream_buffer_bytes: int = Field(
         default=DEFAULT_MAX_STREAM_BUFFER_BYTES,
         description=(
-            "Maximum buffered bytes held back while waiting for an SSE frame boundary. Exceeding "
-            "it blocks rather than flushing text a split secret may sit in the middle of."
+            "Maximum buffered bytes held back while waiting for a flush boundary (a newline-terminated "
+            "chunk, a finish_reason chunk, or a non-text chunk). Exceeding it blocks rather than flushing "
+            "text a split secret may sit in the middle of."
         ),
     )
     cache_findings: bool = Field(

@@ -136,11 +136,111 @@ async def test_oversized_buffer_blocks() -> None:
 
 
 async def test_clean_stream_passes_through() -> None:
+    """No finding, no newline: full text still arrives before the finish chunk.
+
+    Most OpenAI-compatible deltas carry no newline, so the whole reply used
+    to sit in the buffer until the finish chunk -- and then ride it, where a
+    client that stops at ``finish_reason`` discards it as an empty turn.
+    """
     guardrail = build_guardrail(scanner=FakeScanner(()))
     data = chat_request("hello")
-    stream = chunks("hello ", "world\n")
-    out = await _collect(guardrail, stream, data)
-    assert [c.choices[0].delta.content for c in out] == ["hello world\n"] or len(out) >= 1
+    out = await _collect(guardrail, chunks("hello ", "world"), data)
+    text = "".join(c.choices[0].delta.content or "" for c in out)
+    assert text == "hello world"
+    assert all(c.choices[0].finish_reason is None for c in out)
+
+
+async def test_finish_chunk_without_newline_delivers_text_before_finish() -> None:
+    """Buffered text precedes the finish chunk; the finish chunk stays empty.
+
+    The reported failure: newline-less deltas buffered to the end, the finish
+    chunk (``finish_reason='stop'``, empty delta) became the flush carrier,
+    and the client discarded everything at its terminator, seeing an empty
+    turn.
+    """
+    guardrail = build_guardrail(scanner=FakeScanner(()))
+    data = chat_request("hello")
+
+    async def stream():
+        yield StreamChunk("Hello ")
+        yield StreamChunk("world")
+        yield StreamChunk(None, finish_reason="stop")
+
+    out = await _collect(guardrail, stream(), data)
+    assert len(out) == 2
+    assert out[0].choices[0].delta.content == "Hello world"
+    assert out[0].choices[0].finish_reason is None
+    assert out[-1].choices[0].finish_reason == "stop"
+    assert not out[-1].choices[0].delta.content
+
+
+async def test_finish_chunk_carrying_text_is_masked_and_stripped() -> None:
+    """Text on the finish chunk itself is masked onto a carrier, never raw."""
+    guardrail = build_guardrail(scanner=FakeScanner((make_finding(),)))
+    data = chat_request("hello")
+
+    async def stream():
+        yield StreamChunk(f"tail {SAMPLE_SECRET}", finish_reason="stop")
+
+    out = await _collect(guardrail, stream(), data)
+    text = "".join(c.choices[0].delta.content or "" for c in out if c.choices[0].finish_reason is None)
+    assert SAMPLE_SECRET not in text
+    assert text == "tail [REDACTED:generic-api-key]"
+    assert out[-1].choices[0].finish_reason == "stop"
+    assert SAMPLE_SECRET not in (out[-1].choices[0].delta.content or "")
+    assert not out[-1].choices[0].delta.content
+
+
+async def test_non_text_chunk_flushes_before_it_without_carrying_text() -> None:
+    """Usage/tool chunks must not become the carrier for buffered text."""
+    guardrail = build_guardrail(scanner=FakeScanner(()))
+    data = chat_request("hello")
+    finish = StreamChunk(None, finish_reason="stop")
+
+    async def stream():
+        yield StreamChunk("buffered ")
+        yield StreamChunk("text")
+        yield finish
+
+    out = await _collect(guardrail, stream(), data)
+    assert out[0] is not finish
+    assert out[0].choices[0].delta.content == "buffered text"
+    assert out[0].choices[0].finish_reason is None
+    assert out[-1].choices[0].finish_reason == "stop"
+
+
+async def test_real_litellm_stream_types() -> None:
+    """Real ``ModelResponseStream`` chunks: text lands on a finish-free carrier.
+
+    litellm's ``Delta`` keeps ``content`` in ``__pydantic_extra__``, so a
+    carrier that only passes the fake chunk's attribute check can still come
+    back empty in ``model_dump`` -- which is what the SSE layer serializes.
+    """
+    from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
+
+    def real(content: str | None, finish_reason: str | None = None) -> ModelResponseStream:
+        return ModelResponseStream(
+            choices=[StreamingChoices(index=0, delta=Delta(content=content), finish_reason=finish_reason)]
+        )
+
+    guardrail = build_guardrail(scanner=FakeScanner((make_finding(),)))
+    data = chat_request("hello")
+
+    async def stream():
+        yield real(f"head {SAMPLE_SECRET[:9]}")
+        yield real(f"{SAMPLE_SECRET[9:]} tail")
+        yield real(None, finish_reason="stop")
+
+    out = await _collect(guardrail, stream(), data)
+    dumped_text = "".join(
+        (chunk.model_dump(exclude_none=True)["choices"][0].get("delta", {}).get("content") or "")
+        for chunk in out
+    )
+    assert SAMPLE_SECRET not in dumped_text
+    assert "tail" in dumped_text
+    finishes = [c.choices[0].finish_reason for c in out]
+    assert finishes[-1] == "stop"
+    assert all(f is None for f in finishes[:-1])
 
 
 async def test_streaming_disabled_passes_through() -> None:

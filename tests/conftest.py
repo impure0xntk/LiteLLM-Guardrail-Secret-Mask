@@ -155,10 +155,11 @@ class Delta:
 
 
 class StreamChoice:
-    __slots__ = ("delta",)
+    __slots__ = ("delta", "finish_reason")
 
-    def __init__(self, content: str | None) -> None:
+    def __init__(self, content: str | None, finish_reason: str | None = None) -> None:
         self.delta = Delta(content)
+        self.finish_reason = finish_reason
 
 
 class StreamChunk:
@@ -166,8 +167,8 @@ class StreamChunk:
 
     __slots__ = ("choices",)
 
-    def __init__(self, content: str | None) -> None:
-        self.choices = [StreamChoice(content)]
+    def __init__(self, content: str | None, finish_reason: str | None = None) -> None:
+        self.choices = [StreamChoice(content, finish_reason=finish_reason)]
 
 
 async def collect(agen: AsyncIterator[Any]) -> list[Any]:

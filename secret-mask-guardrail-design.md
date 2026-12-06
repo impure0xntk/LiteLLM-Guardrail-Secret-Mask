@@ -507,8 +507,13 @@ next both slip through.
 
 Behaviour:
 
-- Buffer deltas until an SSE frame boundary (a chunk ending in `\n`) before
-  scanning
+- Buffer deltas until a flush boundary before scanning: a chunk ending in
+  `\n`, a `finish_reason` chunk, or a non-text chunk (usage, tool calls).
+  Buffered text is delivered masked on a carrier copy whose `finish_reason`
+  is cleared, always before the boundary chunk. Text must never ride the
+  finish chunk or follow it: a client that stops reading at `finish_reason`
+  discards it and the turn reads as empty. The finish chunk itself goes out
+  with its delta text stripped, since the text already left masked.
 - Exceeding `max_stream_buffer_bytes` (64 KB, matching Presidio's
   `_MAX_FIRST_SSE_FRAME_BYTES`) without a boundary **blocks** rather than
   flushing text a half-secret may sit inside
