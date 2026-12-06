@@ -138,7 +138,8 @@ class SecretMaskGuardrailConfigModel(GuardrailConfigModel):  # type: ignore[misc
         default=False,
         description=(
             "When True, emits an INFO line per request (counts and rule IDs only, never secret "
-            "values, matches or prompts)."
+            "values, matches or prompts) to stdout. The package logger always writes to stdout "
+            "at INFO level, so startup, warnings and errors are visible there too."
         ),
     )
     audit_log_path: str | None = Field(

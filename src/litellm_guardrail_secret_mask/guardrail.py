@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import fnmatch
 import logging
+import sys
 import time
 import uuid
 from collections.abc import AsyncGenerator, Mapping, Sequence
@@ -70,6 +71,36 @@ __all__ = [
 ]
 
 logger = logging.getLogger(__name__)
+
+
+def _ensure_stdout_logging() -> logging.Logger:
+    """Route this package's logs to stdout at INFO level.
+
+    Without a handler of its own, ``logger.*`` calls here only reach
+    logging's last-resort stderr handler at WARNING and above, so the
+    startup line and the per-request lines (when ``logging`` is enabled)
+    vanish under a proxy that never configures this package. Configuring
+    the parent package logger covers the ``scanner`` and ``audit``
+    children too, and ``propagate = False`` keeps litellm's root handlers
+    from printing a second copy. Rebinding ``stream`` on every call keeps
+    the handler pointed at the current ``sys.stdout``.
+    """
+    package_logger = logging.getLogger(__package__ or "litellm_guardrail_secret_mask")
+    handler = next(
+        (h for h in package_logger.handlers if getattr(h, "_secret_mask_stdout", False)),
+        None,
+    )
+    if handler is None:
+        handler = logging.StreamHandler(sys.stdout)
+        handler._secret_mask_stdout = True  # type: ignore[attr-defined]
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+        package_logger.addHandler(handler)
+    else:
+        handler.stream = sys.stdout
+    package_logger.setLevel(logging.INFO)
+    package_logger.propagate = False
+    return package_logger
+
 
 GUARDRAIL_PROVIDER_NAME = "secret-mask"
 INTEGRATION_KEY = "secret-mask"
@@ -329,6 +360,7 @@ class SecretMaskGuardrail(CustomGuardrail):
         self.cache_findings = _coerce_bool(cache_findings, default=True)
         self.min_secret_length = _coerce_int(min_secret_length, default=4)
         self.enable_logging = _coerce_bool(enable_logging, default=False)
+        _ensure_stdout_logging()
         self.streaming = _coerce_bool(streaming, default=True)
         self.audit = AuditLogger(audit_log_path)
 

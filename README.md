@@ -59,7 +59,7 @@ See [`examples/config.example.yaml`](examples/config.example.yaml) for every opt
 | `min_secret_length` | `4` | Discard findings shorter than this length (near-certain false positives). |
 | `max_scan_bytes` | `262144` | Joined text length ceiling (256 KB) before scanning. |
 | `cache_findings` | `true` | Cache detection results by fingerprint and whole-text digest. |
-| `logging` | `false` | When true, emits an INFO line per request (counts and rule IDs only). |
+| `logging` | `false` | When true, emits an INFO line per request (counts and rule IDs only) to **stdout**. The package logger is always routed to stdout at INFO level, so startup, warnings and errors appear there too. |
 
 ### Fail closed by default
 
