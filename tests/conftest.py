@@ -65,14 +65,22 @@ class FakeScanner(SecretScanner):
 def make_finding(
     secret: str = SAMPLE_SECRET,
     rule_id: str = "generic-api-key",
-    redacted_match: str = "",
+    start: int = -1,
+    end: int = -1,
 ) -> Finding:
     return Finding(
         rule_id=rule_id,
         secret=secret,
         fingerprint=f"{rule_id}:{secret[:4]}",
-        redacted_match=redacted_match,
+        start=start,
+        end=end,
     )
+
+
+def positioned_finding(text: str, secret: str, rule_id: str = "generic-api-key") -> Finding:
+    """A finding with the offsets betterleaks would have reported for ``text``."""
+    start = text.index(secret)
+    return make_finding(secret=secret, rule_id=rule_id, start=start, end=start + len(secret))
 
 
 @pytest.fixture

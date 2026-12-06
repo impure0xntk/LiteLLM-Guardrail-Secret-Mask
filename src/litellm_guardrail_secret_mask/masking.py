@@ -1,10 +1,10 @@
 """Secret replacement.
 
-Substring replacement only, never regex: a real secret routinely contains
-``$``, ``{``, ``\\`` and ``|``, and escaping every one of them is slower and
-more error-prone than ``str.replace``.
+This module makes no detection decision. betterleaks said which substring is a
+secret and where it sits; the only job here is to splice a placeholder in at
+that position. Everything below is offset arithmetic.
 
-Two invariants carry over from agent-guard's redaction tests:
+Two invariants:
 
 1. Replace longest secret first. Applying ``abcd`` before ``abcd-long`` turns
    the longer value into ``[REDACTED]-long``, leaving a detectable remainder.
@@ -25,12 +25,11 @@ __all__ = [
     "mask_text_with_plan",
     "numbered_token",
     "redaction_token",
+    "splice_findings",
 ]
 
 _TOKEN_PREFIX = "<SECRET_"
 _REDACTED_PREFIX = "[REDACTED:"
-# betterleaks --redact replaces the secret with this literal in Match/Line.
-_BETTERLEAKS_REDACTED = "REDACTED"
 
 
 class MaskResult:
@@ -98,13 +97,6 @@ def build_mask_plan(
         secret = finding.secret
         if not secret:
             continue  # Would insert the token between every character.
-        if secret == _BETTERLEAKS_REDACTED:
-            # Irreversible mode with --redact: the original value is gone, so
-            # the redacted_match is the masked text and no substring replacement
-            # is possible. Skip the plan entry; mask_text handles this case via
-            # _mask_from_redacted. Reversible mode never sees REDACTED because
-            # the scanner runs with redact=False.
-            continue
         if token_mode == "reversible":
             token = secret_to_token.get(secret)
             if token is None:
@@ -129,38 +121,117 @@ def build_mask_plan(
 def mask_text(text: str, findings: Iterable[Finding], *, token_mode: str = "irreversible") -> MaskResult:
     """Replace every finding in ``text`` and report what changed.
 
-    When every finding carries a ``redacted_match`` (betterleaks ran with
-    ``--redact``), the redacted Match is used directly as the masked text for
-    irreversible mode: betterleaks has already replaced every occurrence, so
-    this cannot miss one the way substring replacement can. Reversible mode
-    and findings without a redacted Match fall back to substring replacement.
+    Findings that carry offsets are spliced in one pass, so a value appearing
+    twice is replaced exactly where betterleaks reported it. Findings without
+    offsets (hand-built in tests, or a backend that omits them) fall back to
+    substring replacement.
     """
     findings = list(findings)
-    if token_mode == "irreversible" and findings and all(f.redacted_match for f in findings):
-        return _mask_from_redacted(text, findings)
+    if any(f.start >= 0 and f.end >= f.start for f in findings):
+        return splice_findings(text, findings, token_mode=token_mode)
     pairs = build_mask_plan(findings, token_mode=token_mode)
     return mask_text_with_plan(text, pairs)
 
 
-def _mask_from_redacted(text: str, findings: Sequence[Finding]) -> MaskResult:
-    """Build masked text from betterleaks' redacted Match fields.
+def splice_findings(
+    text: str,
+    findings: Sequence[Finding],
+    *,
+    token_mode: str = "irreversible",
+    existing_tokens: Mapping[str, str] | None = None,
+) -> MaskResult:
+    """Splice placeholders into ``text`` at the offsets betterleaks reported.
 
-    Each finding's ``redacted_match`` is the original Match with every secret
-    occurrence replaced by ``REDACTED``. For a single-line scan target that
-    equals the masked text. For multi-line input or multiple findings the
-    redacted Match only covers one line, so this falls back to substring
-    replacement to avoid dropping the rest of the body.
+    Offsets are character offsets into the scanned text. The splice runs
+    right-to-left so earlier offsets stay valid, and overlapping findings keep
+    only the longest one, which is the same precedence the substring path gives
+    a value that contains another value.
     """
-    if len(findings) != 1:
-        return mask_text_with_plan(text, build_mask_plan(findings, token_mode="irreversible"))
-    redacted = findings[0].redacted_match
-    if redacted == text:
-        # Input is already the redacted text (e.g. re-scan of masked output).
-        return MaskResult(text, replacements=1, texts={text: redacted})
-    if "\n" in text:
-        # Multi-line: Match covers one line only, so use substring replacement.
-        return mask_text_with_plan(text, build_mask_plan(findings, token_mode="irreversible"))
-    return MaskResult(redacted, replacements=1, texts={text: redacted})
+    positioned = tuple(f for f in findings if f.start >= 0 and f.end >= f.start)
+    if not positioned:
+        # No offsets means nothing to splice at: betterleaks told us the value
+        # but not where, so replacement by value is all there is.
+        return mask_text_with_plan(
+            text,
+            build_mask_plan(findings, token_mode=token_mode, existing_tokens=existing_tokens),
+        )
+
+    if not text:
+        return MaskResult(text)
+
+    if token_mode == "reversible":
+        # Start above every number already spoken for, including ones the
+        # caller bound earlier in this request, so two values never share one.
+        bound: dict[str, str] = {value: key for key, value in (existing_tokens or {}).items()}
+        next_index = max((len(existing_tokens or {}), len(findings))) + 1
+        used = set(existing_tokens or {})
+    else:
+        bound = {}
+        next_index = 1
+        used = set()
+    tokens: dict[str, str] = {}
+
+    spans: list[tuple[int, int, str]] = []
+    for finding in positioned:
+        start, end = finding.start, finding.end
+        if not finding.secret or end > len(text):
+            continue
+        if text[start:end] != finding.secret:
+            # The offsets do not describe this text (a truncated scan, or a
+            # caller passing findings from another body). Splicing here would
+            # corrupt the text, so the finding is skipped.
+            continue
+        if token_mode == "reversible":
+            token = bound.get(finding.secret)
+            if token is None:
+                while numbered_token(next_index) in used:
+                    next_index += 1
+                token = numbered_token(next_index)
+                used.add(token)
+                bound[finding.secret] = token
+            # Reported because this text now carries it, whether just bound or
+            # reused from earlier in the request.
+            tokens[token] = finding.secret
+        else:
+            token = redaction_token(finding.rule_id)
+        spans.append((start, end, token))
+
+    if not spans:
+        return MaskResult(text)
+
+    # Longest first, then leftmost: a finding nested inside a longer one loses,
+    # which is what "replace the longest value first" means positionally.
+    spans.sort(key=lambda span: (-(span[1] - span[0]), span[0]))
+    kept: list[tuple[int, int, str]] = []
+    for start, end, token in spans:
+        if any(start < other_end and other_start < end for other_start, other_end, _ in kept):
+            continue
+        kept.append((start, end, token))
+
+    kept.sort(key=lambda span: span[0], reverse=True)
+    masked = text
+    replaced = 0
+    for start, end, token in kept:
+        masked = masked[:start] + token + masked[end:]
+        replaced += 1
+
+    unpositioned = tuple(f for f in findings if f.start < 0 or f.end < f.start)
+    if unpositioned:
+        # Values the report gave no position for still have to go, and after the
+        # splice the text is shorter but every remaining occurrence is still a
+        # real one, so they are replaced by value on the spliced result.
+        known = dict(existing_tokens or {}) if token_mode == "reversible" else {}
+        known.update(tokens)
+        plan = build_mask_plan(unpositioned, token_mode=token_mode, existing_tokens=known)
+        follow = mask_text_with_plan(masked, plan)
+        if follow.replacements:
+            masked = follow.text
+            replaced += follow.replacements
+            tokens.update(follow.tokens)
+
+    if not replaced:
+        return MaskResult(text)
+    return MaskResult(masked, replacements=replaced, tokens=tokens, texts={text: masked})
 
 
 def mask_text_with_plan(text: str, pairs: Sequence[tuple[str, str]]) -> MaskResult:

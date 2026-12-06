@@ -13,7 +13,7 @@ tested without the real binary:
 
 Behaviour is driven by env vars so tests can script each scenario:
 
-    MOCK_BETTERLEAKS_MODE=clean|findings|garbage|no-report|slow|fail
+    MOCK_BETTERLEAKS_MODE=clean|findings|empty-secret|garbage|no-report|slow|fail
     MOCK_BETTERLEAKS_SECRET=<secret to report>
     MOCK_BETTERLEAKS_RULE=<rule id to report>
 """
@@ -66,20 +66,19 @@ def main(argv: list[str]) -> int:
     if MODE == "findings":
         secret = os.environ.get("MOCK_BETTERLEAKS_SECRET", "")
         rule = os.environ.get("MOCK_BETTERLEAKS_RULE", "generic-api-key")
-        # Mirror the real v1 report shape: Secret is the replacement source and
-        # Fingerprint is value-free.
+        # Mirror the real v1 report shape: columns are 1-based and EndColumn is
+        # the last character of the match, inclusive.
+        column = source.find(secret) + 1 if secret else 0
         findings.append(
             {
                 "RuleID": rule,
                 "Description": "mock finding",
                 "StartLine": 1,
                 "EndLine": 1,
-                "StartColumn": 1,
-                "EndColumn": len(secret) + 1,
-                # Mirror the real v1 report shape with --redact: Match has the
-                # secret replaced by REDACTED, and Secret is flattened too.
-                "Match": f'key = "REDACTED"',
-                "Secret": "REDACTED",
+                "StartColumn": column,
+                "EndColumn": column + len(secret) - 1,
+                "Match": secret,
+                "Secret": secret,
                 "File": "",
                 "Entropy": 5.0,
                 "Fingerprint": f"mock:{rule}",
@@ -87,25 +86,6 @@ def main(argv: list[str]) -> int:
         )
     elif MODE == "empty-secret":
         findings.append({"RuleID": "generic-api-key", "Secret": "", "Fingerprint": "mock:empty"})
-    elif MODE == "findings-raw":
-        # Non-redacted shape for reversible-mode tests: Secret keeps the value.
-        secret = os.environ.get("MOCK_BETTERLEAKS_SECRET", "")
-        rule = os.environ.get("MOCK_BETTERLEAKS_RULE", "generic-api-key")
-        findings.append(
-            {
-                "RuleID": rule,
-                "Description": "mock finding",
-                "StartLine": 1,
-                "EndLine": 1,
-                "StartColumn": 1,
-                "EndColumn": len(secret) + 1,
-                "Match": f'key = "{secret}"',
-                "Secret": secret,
-                "File": "",
-                "Entropy": 5.0,
-                "Fingerprint": f"mock:{rule}",
-            }
-        )
 
     json.dump(findings, sys.stdout)
     return 0

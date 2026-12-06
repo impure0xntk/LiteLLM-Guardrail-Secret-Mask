@@ -41,7 +41,7 @@ buildPythonPackage {
     mkdir -p tests/fixtures
     cat > tests/fixtures/mock-betterleaks <<'MOCK_EOF'
 #!${python3}/bin/python3
-"""Test double for the betterleaks CLI (kept in sync with tests/fixtures)."""
+"""Test double for the betterleaks CLI (generated from tests/fixtures)."""
 from __future__ import annotations
 
 import json
@@ -67,31 +67,41 @@ def main(argv: list[str]) -> int:
         return 0
     if argv[0] != "stdin":
         return 2
+
     if MODE == "fail":
         sys.stderr.write("mock betterleaks configured to fail\n")
         return 1
     if MODE == "slow":
         time.sleep(float(os.environ.get("MOCK_BETTERLEAKS_SLEEP", "2")))
+
+    # Drain stdin so the parent's communicate() never blocks on a full pipe.
     source = sys.stdin.read()
+
     report_path = _flag(argv, "--report-path")
+
     if MODE == "no-report" or report_path != "-":
-        return 0
+        return 0  # Exit clean without writing anything: untrustworthy verdict.
+
     if MODE == "garbage":
         sys.stdout.write("{not json")
         return 0
+
     findings: list[dict[str, object]] = []
     if MODE == "findings":
         secret = os.environ.get("MOCK_BETTERLEAKS_SECRET", "")
         rule = os.environ.get("MOCK_BETTERLEAKS_RULE", "generic-api-key")
+        # Mirror the real v1 report shape: columns are 1-based and EndColumn is
+        # the last character of the match, inclusive.
+        column = source.find(secret) + 1 if secret else 0
         findings.append(
             {
                 "RuleID": rule,
                 "Description": "mock finding",
                 "StartLine": 1,
                 "EndLine": 1,
-                "StartColumn": 1,
-                "EndColumn": len(secret) + 1,
-                "Match": f'key = "{secret}"',
+                "StartColumn": column,
+                "EndColumn": column + len(secret) - 1,
+                "Match": secret,
                 "Secret": secret,
                 "File": "",
                 "Entropy": 5.0,
@@ -100,6 +110,7 @@ def main(argv: list[str]) -> int:
         )
     elif MODE == "empty-secret":
         findings.append({"RuleID": "generic-api-key", "Secret": "", "Fingerprint": "mock:empty"})
+
     json.dump(findings, sys.stdout)
     return 0
 

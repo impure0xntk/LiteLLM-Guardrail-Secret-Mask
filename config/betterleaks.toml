@@ -21,6 +21,11 @@ title = "litellm-secret-mask"
 # Gitleaks config format version; betterleaks v1.x still validates this field.
 minVersion = "8.25.0"
 
+# NOTE: every regex below is a TOML literal string ('''...'''). A basic string
+# ("...") silently eats the backslash in \b and \w, and the rule then never
+# matches. ``betterleaks config check`` still passes, so the mistake is invisible
+# until a secret goes out unmasked.
+
 [allowlist]
 description = "Global placeholder exclusion"
 # Anchored: the entire candidate must be one of these shapes.
@@ -165,3 +170,28 @@ id = "bearer-header"
 description = "Detected an HTTP Bearer Authorization header"
 regex = '''(?i)authorization:\s*Bearer\s+[A-Za-z0-9_\-\.]{20,}'''
 keywords = ["bearer"]
+
+# The rules below exist because a deployment's own internal addresses are
+# secrets in this guardrail's threat model: an internal IP or hostname in a
+# prompt tells the model where the private network is. They are the reason the
+# Python layer must not prefilter on keywords: none of these carry one.
+
+[[rules]]
+id = "private-ipv4"
+description = "Detected a private IPv4 address"
+# \b is a word boundary, so 10.x only matches at the start of an octet. The
+# trailing \b is required: betterleaks 1.10.x drops digit/dot-only matches.
+regex = '''(?:\b10|\b172|\b192|\b127)\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\b'''
+keywords = ["10.", "172.", "192.", "127."]
+
+[[rules]]
+id = "private-ipv6"
+description = "Detected a private IPv6 address"
+regex = '''(?i)\b(?:fd[0-9a-f]{2}:|fe80:|::1)[\w:.]*'''
+keywords = ["fd", "fe80", "::1"]
+
+[[rules]]
+id = "internal-domain"
+description = "Detected an internal hostname"
+regex = '''(?i)(?:[a-z0-9-]+[.])*ntkinstance[.]dpdns[.]org'''
+keywords = ["ntkinstance"]

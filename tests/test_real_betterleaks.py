@@ -46,6 +46,33 @@ def test_real_detection_masks_secret() -> None:
     assert "[REDACTED:" in masked
 
 
+def test_real_detection_keeps_surrounding_text() -> None:
+    """Only the matched span is replaced, not the whole line."""
+    masked = mask_via_hook(f"before {SAMPLE_SECRET} after")
+    assert masked == "before [REDACTED:openai-api-key] after"
+
+
+MIXED = "10.0.0.1 192.168.10.1 172.20.10.1 vpn-bot.ntkinstance.dpdns.org"
+
+
+def test_real_masks_internal_addresses_and_domain() -> None:
+    """Regression: every internal address on one line must be masked.
+
+    The bundled config carries private-ipv4 and internal-domain rules, and the
+    Python layer must not drop text a rule targets before betterleaks sees it.
+    """
+    masked = mask_via_hook(MIXED)
+    for secret in ("10.0.0.1", "192.168.10.1", "172.20.10.1", "vpn-bot.ntkinstance.dpdns.org"):
+        assert secret not in masked
+    assert masked.count("[REDACTED:") == 4
+
+
+def test_real_masks_ipv6() -> None:
+    masked = mask_via_hook("printer at fd00::1 and link fe80::abcd")
+    assert "fd00::1" not in masked
+    assert "fe80::abcd" not in masked
+
+
 def test_real_scan_detects_aws_and_github_tokens() -> None:
     """The bundled ruleset, not just the generic one, must actually fire."""
     assert AWS_KEY not in mask_via_hook(f"aws {AWS_KEY}")

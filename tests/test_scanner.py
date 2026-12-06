@@ -19,6 +19,7 @@ from litellm_guardrail_secret_mask.scanner import (
     ScanError,
     SecretScanner,
     join_scan_text,
+    join_scan_text_spans,
     resolve_betterleaks_binary,
 )
 
@@ -59,20 +60,26 @@ def test_detection_returns_finding() -> None:
         _scan("findings", f'key = "{SAMPLE_SECRET}"', MOCK_BETTERLEAKS_SECRET=SAMPLE_SECRET)
     )
     assert len(findings) == 1
-    # With --redact, Secret is flattened; the redacted Match is the masked text.
-    assert findings[0].secret == "REDACTED"
-    assert findings[0].redacted_match == 'key = "REDACTED"'
+    # --redact is never passed, so Secret keeps the value and the offsets point
+    # at it in the scanned text.
+    assert findings[0].secret == SAMPLE_SECRET
     assert findings[0].rule_id == "generic-api-key"
 
 
-def test_detection_raw_returns_original_secret() -> None:
-    """Without --redact (reversible mode), Secret keeps the original value."""
+def test_detection_reports_offsets_into_the_scanned_text() -> None:
+    text = f'key = "{SAMPLE_SECRET}"'
+    findings = asyncio.run(_scan("findings", text, MOCK_BETTERLEAKS_SECRET=SAMPLE_SECRET))
+    start, end = findings[0].start, findings[0].end
+    assert text[start:end] == SAMPLE_SECRET
+
+
+def test_detection_keeps_original_secret() -> None:
+    """No --redact flag exists any more, so Secret always carries the value."""
     findings = asyncio.run(
-        _scan("findings-raw", f'key = "{SAMPLE_SECRET}"', MOCK_BETTERLEAKS_SECRET=SAMPLE_SECRET)
+        _scan("findings", f'key = "{SAMPLE_SECRET}"', MOCK_BETTERLEAKS_SECRET=SAMPLE_SECRET)
     )
     assert len(findings) == 1
     assert findings[0].secret == SAMPLE_SECRET
-    assert findings[0].redacted_match == f'key = "{SAMPLE_SECRET}"'
 
 
 def test_clean_report_returns_empty() -> None:
@@ -102,7 +109,13 @@ def test_v2_object_report_is_accepted() -> None:
                 "rule_id": "generic-api-key",
                 "description": "Generic API Key",
                 "location": {},
-                "match": {"value": SAMPLE_SECRET, "fingerprint": "test:finding:1", "line": f'key = "{SAMPLE_SECRET}"'},
+                "match": {
+                    "value": SAMPLE_SECRET,
+                    "fingerprint": "test:finding:1",
+                    "line": f'key = "{SAMPLE_SECRET}"',
+                    "start": 6,
+                    "end": 6 + len(SAMPLE_SECRET),
+                },
             }
         ],
         "scan": {"target": "", "findings": 1},
@@ -112,7 +125,8 @@ def test_v2_object_report_is_accepted() -> None:
     assert findings[0].secret == SAMPLE_SECRET
     assert findings[0].rule_id == "generic-api-key"
     assert findings[0].fingerprint == "test:finding:1"
-    assert findings[0].redacted_match == f'key = "{SAMPLE_SECRET}"'
+    assert findings[0].start == 6
+    assert findings[0].end == 6 + len(SAMPLE_SECRET)
 
 
 def test_v2_empty_findings_is_empty() -> None:
@@ -165,7 +179,7 @@ def test_empty_secret_is_dropped() -> None:
 
 def test_short_secrets_dropped_by_min_length() -> None:
     scanner = mock_scanner(min_secret_length=8)
-    os.environ["MOCK_BETTERLEAKS_MODE"] = "findings-raw"
+    os.environ["MOCK_BETTERLEAKS_MODE"] = "findings"
     os.environ["MOCK_BETTERLEAKS_SECRET"] = "abc"
     try:
         assert asyncio.run(scanner.scan("api_key = abc")) == ()
@@ -234,6 +248,19 @@ def test_join_scan_text_skips_empties() -> None:
     assert join_scan_text(["a", "", "b"]) == "a\nb"
 
 
+def test_spans_align_with_the_joined_text_after_an_empty_part() -> None:
+    """Each span must slice out its own text from what betterleaks received.
+
+    A span that counted the dropped empty part shifted every later text left,
+    so a finding belonging to the second message was spliced into the first.
+    """
+    parts = ["system hello", "", "user world"]
+    joined, spans = join_scan_text_spans(parts)
+    assert joined == join_scan_text(parts)
+    # One span per non-empty part, in order.
+    assert tuple(joined[start:end] for start, end in spans) == ("system hello", "user world")
+
+
 def test_bare_domain_reaches_betterleaks(tmp_path: Path) -> None:
     """Keyword matching is betterleaks' job: a bare domain must reach the spawn.
 
@@ -242,12 +269,7 @@ def test_bare_domain_reaches_betterleaks(tmp_path: Path) -> None:
     raises missing_binary rather than silently returning ().
     """
     config = tmp_path / "custom.toml"
-    config.write_text(
-        '[[rules]]\n'
-        'id = "domain"\n'
-        'regex = \'[a-z.]+\'\n'
-        'keywords = ["ntkinstance.dpdns.org"]\n'
-    )
+    config.write_text('[[rules]]\nid = "domain"\nregex = \'[a-z.]+\'\nkeywords = ["ntkinstance.dpdns.org"]\n')
     scanner = mock_scanner(config_path=str(config))
     scanner.binary = "/nonexistent/betterleaks"
     with pytest.raises(ScanError) as excinfo:

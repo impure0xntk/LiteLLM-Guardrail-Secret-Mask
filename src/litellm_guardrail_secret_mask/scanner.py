@@ -6,6 +6,10 @@ on stdout, which removes the temp file entirely. Every failure mode collapses
 into :class:`ScanError` so callers make one fail-open/closed decision instead
 of switching on exception types.
 
+Division of labour, which is the whole point of this module: betterleaks decides
+*what* is a secret and *where* it sits, and this module only translates that
+answer. Nothing here classifies, filters by keyword, or rewrites match text.
+
 Contract verified against betterleaks 1.10.1 (nixpkgs) and 2.0.0-rc.17:
 
 * ``--exit-code 0`` keeps a detection from masquerading as a tool failure.
@@ -13,13 +17,10 @@ Contract verified against betterleaks 1.10.1 (nixpkgs) and 2.0.0-rc.17:
 * ``--report-format json --report-path -`` writes the report to stdout. v1.x
   emits a bare array; v2 emits an object envelope, which :meth:`parse_report`
   unwraps.
-* ``--redact`` (100%) makes betterleaks replace every secret occurrence in the
-  report's ``Match``/``Line`` fields with ``REDACTED`` before writing JSON. The
-  guardrail uses that redacted ``Match`` as the masked text for irreversible
-  mode, so masking is done by betterleaks itself and cannot miss an occurrence
-  the way substring replacement can. ``Secret`` is also flattened to
-  ``REDACTED``, so reversible mode (which needs the original value) is only
-  available when the scanner was constructed with ``redact=False``.
+* ``--redact`` is never passed. It flattens ``Secret`` and ``Match`` to
+  ``REDACTED``, which destroys both the value and the line the value sat on.
+  Without it the report carries ``Secret`` (what to remove) and
+  ``StartColumn``/``EndColumn`` (where), which is all the replacement needs.
 """
 
 from __future__ import annotations
@@ -35,8 +36,6 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-
-from .allowlist import is_allowed
 
 __all__ = [
     "Finding",
@@ -77,6 +76,13 @@ def _drops_numeric_findings(version: str) -> bool:
     return minor <= _NUMERIC_FINDING_DROP_LAST_MINOR
 
 
+def _as_int(value: Any) -> int | None:
+    """Return ``value`` as an int, or None when it is not a usable number."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return int(value)
+
+
 def _v2_secret(entry: Mapping[str, Any]) -> Any:
     """Return the secret value from a v2 finding (``match.value``)."""
     match = entry.get("match")
@@ -106,21 +112,24 @@ class ScanError(RuntimeError):
 
 @dataclass(frozen=True, slots=True)
 class Finding:
-    """One betterleaks detection, reduced to the fields this guardrail uses.
+    """One betterleaks detection, reduced to what the replacement step needs.
 
-    ``fingerprint`` is a value-free cache key. ``secret`` is the captured value
-    (flattened to ``REDACTED`` when betterleaks ran with ``--redact``).
-    ``redacted_match`` is the report's ``Match`` field after betterleaks applied
-    ``--redact``; for irreversible mode it is the masked text source and is
-    empty when redaction was disabled. ``Match``/line/column data and ``File``
-    are otherwise dropped: the scan target is always stdin and replacement is
-    substring-based, so positional data has no consumer.
+    ``secret`` is the exact substring betterleaks matched. ``start``/``end`` are
+    its character offsets in the scanned text and are what makes replacement
+    exact: a value that occurs twice, or that contains another finding, is
+    still replaced only where betterleaks said it was. ``line``/``column`` are
+    the report's own 1-based position, kept for logs. ``fingerprint`` is a
+    value-free cache key.
+
     """
 
     rule_id: str
     secret: str
     fingerprint: str
-    redacted_match: str = ""
+    start: int = -1
+    end: int = -1
+    line: int = 0
+    column: int = 0
 
 
 def resolve_betterleaks_binary(explicit: str | None = None) -> str | None:
@@ -183,9 +192,36 @@ def join_scan_text(parts: Sequence[str]) -> str:
     """Concatenate per-message texts into one scan target.
 
     One betterleaks spawn per request keeps the fixed process cost from scaling
-    with message count. Positional fields are unused, so joining loses nothing.
+    with message count. Callers that need to map findings back onto the
+    individual texts use :func:`join_scan_text_spans` instead.
     """
     return "\n".join(part for part in parts if part)
+
+
+def join_scan_text_spans(parts: Sequence[str]) -> tuple[str, tuple[tuple[int, int], ...]]:
+    """Join texts and return one ``(start, end)`` span per input part.
+
+    Findings carry absolute offsets, so the caller needs the inverse mapping to
+    know which text a finding belongs to and where inside it. The result is
+    index-aligned with ``parts``, including the empty ones, so a caller can zip
+    the two together.
+    """
+    chunks: list[str] = []
+    spans: list[tuple[int, int]] = []
+    offset = 0
+    emitted = 0
+    for part in parts:
+        if not part:
+            continue  # join_scan_text drops it, so it contributes no span.
+        if emitted:
+            chunks.append("\n")
+            offset += 1  # The newline between two kept parts.
+        start = offset
+        chunks.append(part)
+        offset += len(part)
+        spans.append((start, offset))
+        emitted += 1
+    return "".join(chunks), tuple(spans)
 
 
 class SecretScanner:
@@ -201,7 +237,6 @@ class SecretScanner:
         min_secret_length: int = 4,
         cache: Any | None = None,
         cache_enabled: bool = True,
-        redact: bool = True,
     ) -> None:
         self.binary = binary
         self.config_path = config_path
@@ -209,15 +244,12 @@ class SecretScanner:
         self.max_scan_bytes = max_scan_bytes
         self.min_secret_length = min_secret_length
         self.cache = cache if cache_enabled else None
-        # Local negative cache so retries of the same body skip the spawn even
-        # when litellm hands us no DualCache instance.
+        # Whole-text caches keyed by digest. The digest is over the exact text
+        # handed to betterleaks; a scan truncated at max_scan_bytes stores under
+        # a truncated-text key so a later full-length retry cannot hit it.
         self._negative_cache: dict[str, bool] = {}
         self._positive_cache: dict[str, tuple[Finding, ...]] = {}
         self._numeric_drop_warned = False
-        # When False, --redact is omitted so Secret keeps the original value.
-        # Irreversible masking uses betterleaks' own redacted Match and does not
-        # need this; reversible mode does.
-        self.redact = redact
 
     async def check_binary(self) -> str:
         """Return the resolved binary path, raising :class:`ScanError` if absent.
@@ -264,10 +296,15 @@ class SecretScanner:
         """Return findings for ``text``, empty when nothing was detected."""
         if not text:
             return ()
-        if len(text.encode("utf-8")) > self.max_scan_bytes:
-            text = text.encode("utf-8")[: self.max_scan_bytes].decode("utf-8", "ignore")
         if len(text) < self.min_secret_length:
             return ()
+
+        # Offsets in the report refer to the bytes betterleaks received, so the
+        # scan target is truncated once, here, and both the digest and the
+        # offsets are computed against that same string.
+        payload = text.encode("utf-8")
+        if len(payload) > self.max_scan_bytes:
+            text = payload[: self.max_scan_bytes].decode("utf-8", "ignore")
 
         digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
         if self._negative_cache.get(digest):
@@ -312,15 +349,7 @@ class SecretScanner:
             "json",
             "--report-path",
             "-",
-            # 100% redact: betterleaks replaces every secret occurrence in
-            # Match/Line with REDACTED before writing JSON. Irreversible mode
-            # uses that redacted Match as the masked text; reversible mode
-            # needs the original Secret and is served by redact=False.
-            "--redact",
         ]
-        if not self.redact:
-            # Drop the flag (and its optional value) so Secret stays original.
-            argv = argv[:-1]
         if config is not None:
             argv.extend(["--config", str(config)])
 
@@ -363,16 +392,17 @@ class SecretScanner:
         *,
         min_secret_length: int = 4,
     ) -> tuple[Finding, ...]:
-        """Reduce a betterleaks report to deduplicated findings.
+        """Reduce a betterleaks report to positioned findings.
 
-                Two report shapes are accepted. betterleaks v1.x writes a bare JSON array;
+        Two report shapes are accepted. betterleaks v1.x writes a bare JSON array;
         v2 writes an object envelope ``{"schema_version", "findings", "scan"}`` whose
         findings use snake_case keys and nest the secret under ``match.value``. Both are
         normalised here so the guardrail works against either backend.
 
-                An absent or empty report means "nothing detected"; any other shape is
-                malformed. Findings with an empty secret are dropped: betterleaks emits
-                them occasionally and replacing on "" corrupts the text.
+        An absent or empty report means "nothing detected"; any other shape is
+        malformed. Findings without a usable secret or position are dropped: the
+        caller replaces by offset, and an offset it cannot trust is worse than a
+        finding it never saw, because the verification pass would still block.
         """
         if report is None:
             return ()
@@ -395,7 +425,7 @@ class SecretScanner:
             )
 
         findings: list[Finding] = []
-        seen: set[str] = set()
+        seen: set[tuple[str, int, int]] = set()
         for entry in entries:
             if not isinstance(entry, Mapping):
                 continue
@@ -404,42 +434,47 @@ class SecretScanner:
                 rule_id = entry.get("rule_id")
                 fingerprint = _v2_fingerprint(entry)
                 match = entry.get("match")
-                redacted_match = match.get("line") if isinstance(match, Mapping) else None
+                source = match if isinstance(match, Mapping) else {}
+                # v2 offsets are 0-based character offsets into the target.
+                start = _as_int(source.get("start"))
+                end = _as_int(source.get("end"))
+                line = _as_int(source.get("start_line"))
+                column = _as_int(source.get("start_column"))
+                if start is not None and start >= 0:
+                    column = start + 1
             else:
                 secret = entry.get("Secret")
                 rule_id = entry.get("RuleID")
                 fingerprint = entry.get("Fingerprint")
-                redacted_match = entry.get("Match")
+                # v1 columns are 1-based and inclusive at both ends, so
+                # StartColumn shifts to a 0-based start and EndColumn is
+                # already the exclusive end it looks like.
+                start = _as_int(entry.get("StartColumn"))
+                end = _as_int(entry.get("EndColumn"))
+                line = _as_int(entry.get("StartLine"))
+                column = start
+                if start is not None and start >= 1:
+                    start = start - 1
             if not isinstance(secret, str) or not secret:
                 continue  # Empty match would replace between every character.
-            # With --redact, Secret is flattened to "REDACTED"; the original
-            # value is unrecoverable, so only the redacted Match is usable.
-            if secret == "REDACTED" and isinstance(redacted_match, str) and redacted_match:
-                findings.append(
-                    Finding(
-                        rule_id=rule_id if isinstance(rule_id, str) else "unknown",
-                        secret=secret,
-                        fingerprint=fingerprint if isinstance(fingerprint, str) else "",
-                        redacted_match=redacted_match,
-                    )
-                )
-                continue
-            if is_allowed(secret, min_secret_length=min_secret_length):
-                # TOML allowlist only anchors what betterleaks captured; the Python
-                # layer also drops repeats and obvious placeholders.
-                continue
             if len(secret) < min_secret_length:
                 continue
-            key = f"{secret}:{rule_id}"
+            rule = rule_id if isinstance(rule_id, str) else "unknown"
+            if start is None or end is None or start < 0 or end < start:
+                start = end = -1
+            key = (rule, start, end)
             if key in seen:
                 continue
             seen.add(key)
             findings.append(
                 Finding(
-                    rule_id=rule_id if isinstance(rule_id, str) else "unknown",
+                    rule_id=rule,
                     secret=secret,
                     fingerprint=fingerprint if isinstance(fingerprint, str) else "",
-                    redacted_match=redacted_match if isinstance(redacted_match, str) else "",
+                    start=start,
+                    end=end,
+                    line=line or 0,
+                    column=column or 0,
                 )
             )
         # Longest first: replacing "abcd" before "abcd-long" would corrupt the

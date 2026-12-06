@@ -116,7 +116,7 @@ quoting and length limits both bite.
 | `--config <toml>` | Optional; omitted means the config bundled in the package |
 
 `--redact` is deliberately **not** passed. It flattens `.Secret` and `.Match`
-to `REDACTED`, destroying the string needed for replacement.
+to `REDACTED`, destroying both the value and the position the splice needs.
 
 ### 3.2 Report shapes
 
@@ -155,11 +155,21 @@ No detection writes `[]` — an empty array, not `null` and not an object.
 Fields consumed:
 
 - `.Secret` / `match.value` — the replacement source. Empty strings are dropped
-- `.RuleID` / `rule_id` — audit logging and the `deny_rule_ids` decision
+- `.RuleID` / `rule_id` — the placeholder text, audit logging, `deny_rule_ids`
 - `.Fingerprint` — cache key, contains no secret material
+- positions — `.StartColumn`/`.EndColumn`, or `match.start`/`match.end`
 
-Unused: `.Match`, line/column data, `.File`. The scan target is always stdin and
-replacement is substring-based, so positional data has no consumer.
+Unused: `.Match`, `.File`. Line/column data is kept only for logs.
+
+### Column conventions differ between the two dialects
+
+v1 columns are 1-based and **inclusive at both ends**: `StartColumn` is the first
+character of the match and `EndColumn` is the last. Converting to a 0-based
+half-open span therefore shifts only the start; `EndColumn` is already the value
+an exclusive end looks like. v2 `match.start`/`match.end` are already 0-based and
+half-open, so they are used as reported. Getting the v1 end wrong by one silently
+drops the last character of every match, and the splice then rejects the finding
+because the offsets no longer describe the text.
 
 ### 3.3 Measured latency (i7-14700F, betterleaks 8.30.1)
 
@@ -348,16 +358,24 @@ matches and replacing on `""` would insert the token between every character.
 
 ### 5.2 `masking.py` — replacement
 
-Substring replacement only, never regex: a real secret routinely contains `$`,
-`{`, `\` and `|`, and escaping each one is slower and more error-prone than
-`str.replace`.
+Replacement is a positional splice, never regex: a real secret routinely
+contains `$`, `{`, `\` and `|`, and escaping each one is slower and more
+error-prone than cutting the string at known offsets. The module makes no
+detection decision — betterleaks said which substring a secret is and where it
+sits, and everything below that is offset arithmetic.
 
-Two invariants carried over from agent-guard's redaction tests:
+Three invariants:
 
 1. **Longest secret first.** Applying `abcd` before `abcd-long` turns the longer
    value into `[REDACTED]-long` and leaves a detectable remainder. The plan is
    sorted by `len(secret)` descending.
 2. **Drop empty secrets.** Replacing on `""` inserts the token everywhere.
+3. **Splice right-to-left**, so earlier offsets stay valid while later ones move.
+
+Splicing rather than replacing by value is what makes a value that occurs twice
+safe: it is removed only where betterleaks reported it, not everywhere it
+happens to appear. Findings the report gave no position for fall back to
+replacement by value, which is why that path still exists.
 
 Two placeholder styles:
 
@@ -455,6 +473,12 @@ Rewriting `data` in place is what reaches the upstream request body:
 `ProxyLogging.pre_call_hook` → `_process_guardrail_callback` rebinds the dict
 returned by `process_pre_call_hook_response` and `/v1/responses` keeps using that
 same dict.
+
+All messages are joined into one scan target so betterleaks spawns once per
+request. Findings come back with offsets into that joined body, so
+`join_scan_text_spans` returns each text's span and the findings are rebased onto
+the text they actually belong to before splicing. Skipping that rebasing puts a
+finding from the second message at an offset inside the first.
 
 The reversible token map is stored under `data["metadata"]["secret_tokens"]` and
 read back by the streaming hook from the same `request_data["metadata"]`.

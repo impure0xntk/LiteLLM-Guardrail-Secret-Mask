@@ -36,8 +36,15 @@ from .config import (
     DEFAULT_MAX_STREAM_BUFFER_BYTES,
     SecretMaskGuardrailConfigModel,
 )
-from .masking import MaskResult, _mask_from_redacted, build_mask_plan, mask_text, mask_text_with_plan
-from .scanner import Finding, ScanError, SecretScanner, join_scan_text, resolve_betterleaks_binary
+from .masking import MaskResult, splice_findings
+from .scanner import (
+    Finding,
+    ScanError,
+    SecretScanner,
+    join_scan_text,
+    join_scan_text_spans,
+    resolve_betterleaks_binary,
+)
 
 if TYPE_CHECKING:
     from litellm.types.guardrails import Guardrail, LitellmParams
@@ -246,6 +253,35 @@ def _apply_to_response(response: Any, replacements: Mapping[str, str]) -> None:
                 message["content"] = replacements[text]
 
 
+def _localise(findings: Sequence[Finding], span_start: int, span_end: int) -> tuple[Finding, ...]:
+    """Rebase findings from the joined scan target onto one text.
+
+    betterleaks reports offsets into the joined body; the replacement happens
+    per text, so each finding's offsets are shifted by the text's own start and
+    findings outside the text are dropped. Findings the report gave no position
+    for are passed through unchanged so the substring fallback still applies.
+    """
+    local: list[Finding] = []
+    for finding in findings:
+        if finding.start < 0:
+            local.append(finding)
+            continue
+        if finding.start < span_start or finding.end > span_end:
+            continue
+        local.append(
+            Finding(
+                rule_id=finding.rule_id,
+                secret=finding.secret,
+                fingerprint=finding.fingerprint,
+                start=finding.start - span_start,
+                end=finding.end - span_start,
+                line=finding.line,
+                column=finding.column,
+            )
+        )
+    return tuple(local)
+
+
 class SecretMaskGuardrail(CustomGuardrail):
     """Detect secrets with betterleaks and replace them before they leave."""
 
@@ -303,9 +339,6 @@ class SecretMaskGuardrail(CustomGuardrail):
             max_scan_bytes=self.max_scan_bytes,
             min_secret_length=self.min_secret_length,
             cache_enabled=self.cache_findings,
-            # Reversible mode needs the original Secret, which --redact
-            # flattens; irreversible mode uses betterleaks' redacted Match.
-            redact=self.token_mode != "reversible",
         )
 
         kwargs.setdefault("mask_request_content", False)
@@ -517,12 +550,17 @@ class SecretMaskGuardrail(CustomGuardrail):
         request_id: str,
         existing_tokens: Mapping[str, str] | None = None,
     ) -> MaskResult:
-        """Scan joined texts once, then build per-text replacements.
+        """Scan the joined texts once, then splice placeholders back per text.
 
-        Joining keeps betterleaks to a single spawn per request; positional fields
-        are unused so the concatenation loses nothing.
+        Joining keeps betterleaks to a single spawn per request. Findings carry
+        offsets into the joined text, so each one is mapped back onto the text
+        it came from and spliced there; nothing is decided in Python beyond
+        that mapping.
         """
-        joined = join_scan_text(texts)
+        joined, spans = join_scan_text_spans(texts)
+        # join_scan_text_spans drops empty texts, so its spans already pair with
+        # the non-empty ones in order.
+        targeted = list(zip((t for t in texts if t), spans, strict=False))
         started = time.perf_counter()
         try:
             findings = await self.scanner.scan(joined)
@@ -553,29 +591,14 @@ class SecretMaskGuardrail(CustomGuardrail):
             # never leave, so this is a block, not a mask.
             self._block(direction, request_id, rule_id=findings[0].rule_id)
 
-        pairs = build_mask_plan(findings, token_mode=self.token_mode, existing_tokens=existing_tokens)
-
-        # Irreversible mode with --redact: betterleaks already produced the
-        # masked text (redacted_match). Use it directly instead of substring
-        # replacement, which cannot work because Secret is flattened to
-        # REDACTED. Reversible mode and findings without redacted_match fall
-        # through to the plan-based path.
-        use_redacted = (
-            self.token_mode == "irreversible"
-            and findings
-            and all(f.redacted_match for f in findings)
-        )
-
         replacements: dict[str, str] = {}
         total = 0
         tokens: dict[str, str] = {}
-        for text in texts:
-            if not text:
+        for text, (span_start, span_end) in targeted:
+            local = _localise(findings, span_start, span_end)
+            if not local:
                 continue
-            if use_redacted:
-                result = _mask_from_redacted(text, findings)
-            else:
-                result = mask_text_with_plan(text, pairs)
+            result = splice_findings(text, local, token_mode=self.token_mode, existing_tokens=existing_tokens)
             if result.replacements:
                 replacements[text] = result.text
                 total += result.replacements
@@ -911,7 +934,6 @@ __all__ += [
     "Finding",
     "ScanError",
     "SecretScanner",
-    "mask_text",
     "redact_metadata",
     "resolve_betterleaks_binary",
 ]

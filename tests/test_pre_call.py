@@ -14,6 +14,7 @@ from tests.conftest import (
     chat_request,
     make_finding,
     multipart_request,
+    positioned_finding,
 )
 
 pytestmark = pytest.mark.asyncio
@@ -181,36 +182,21 @@ async def test_correlation_id_stored() -> None:
     assert data["secret_mask_correlation_id"]
 
 
-async def test_irreversible_uses_redacted_match() -> None:
-    """Irreversible mode masks via betterleaks' redacted Match, not substring."""
-    redacted = f'key = "REDACTED"'
-    guardrail = build_guardrail(
-        scanner=FakeScanner((make_finding(secret="REDACTED", redacted_match=redacted),)),
-        token_mode="irreversible",
-    )
-    data = chat_request(redacted)
-    await guardrail.async_pre_call_hook(user_api_key_dict=None, cache=None, data=data)
-    # The redacted Match is already the masked text; content is unchanged but
-    # the replacement is recorded.
-    assert data["messages"][0]["content"] == redacted
-
-
-async def test_irreversible_redacted_match_replaces_original() -> None:
-    """When input differs from redacted_match, the redacted text replaces it."""
+async def test_irreversible_splices_at_reported_offset() -> None:
+    """Only the matched span is replaced; the rest of the line survives."""
     original = f'key = "{SAMPLE_SECRET}"'
-    redacted = 'key = "REDACTED"'
     guardrail = build_guardrail(
-        scanner=FakeScanner((make_finding(secret="REDACTED", redacted_match=redacted),)),
+        scanner=FakeScanner((positioned_finding(original, SAMPLE_SECRET),)),
         token_mode="irreversible",
     )
     data = chat_request(original)
     await guardrail.async_pre_call_hook(user_api_key_dict=None, cache=None, data=data)
-    assert data["messages"][0]["content"] == redacted
+    assert data["messages"][0]["content"] == 'key = "[REDACTED:generic-api-key]"'
     assert SAMPLE_SECRET not in data["messages"][0]["content"]
 
 
-async def test_irreversible_falls_back_without_redacted_match() -> None:
-    """Findings without redacted_match use substring replacement."""
+async def test_irreversible_falls_back_without_offsets() -> None:
+    """Findings without offsets use substring replacement."""
     guardrail = build_guardrail(
         scanner=FakeScanner((make_finding(),)),
         token_mode="irreversible",
@@ -221,16 +207,36 @@ async def test_irreversible_falls_back_without_redacted_match() -> None:
     assert "[REDACTED:generic-api-key]" in data["messages"][0]["content"]
 
 
+async def test_each_message_spliced_at_its_own_offset() -> None:
+    """Offsets are joined-body absolute; each message is spliced locally."""
+    first = f"system {SAMPLE_SECRET}"
+    second = f"user {SECOND_SECRET}"
+    scanner = FakeScanner(
+        (
+            positioned_finding(f"{first}\n{second}", SAMPLE_SECRET),
+            positioned_finding(f"{first}\n{second}", SECOND_SECRET, "github-pat"),
+        )
+    )
+    guardrail = build_guardrail(scanner=scanner)
+    data = chat_request("first message")
+    data["messages"] = [
+        {"role": "system", "content": first},
+        {"role": "user", "content": second},
+    ]
+    await guardrail.async_pre_call_hook(user_api_key_dict=None, cache=None, data=data)
+    assert data["messages"][0]["content"] == "system [REDACTED:generic-api-key]"
+    assert data["messages"][1]["content"] == "user [REDACTED:github-pat]"
+
+
 async def test_domain_only_rule_text_is_masked() -> None:
     """Regression: a custom rule's target text must reach betterleaks.
 
     The guardrail keeps no keyword prefilter, so a bare domain that only a
-    config-declared rule targets is scanned instead of silently dropped.
+    config-declared rule targets is scanned and spliced.
     """
-    scanner = FakeScanner(
-        (make_finding(secret="REDACTED", rule_id="domain", redacted_match="vpn-bot.REDACTED"),)
-    )
+    text = "vpn-bot.ntkinstance.dpdns.org"
+    scanner = FakeScanner((positioned_finding(text, text, "internal-domain"),))
     guardrail = build_guardrail(scanner=scanner, token_mode="irreversible")
-    data = chat_request("vpn-bot.ntkinstance.dpdns.org")
+    data = chat_request(text)
     await guardrail.async_pre_call_hook(user_api_key_dict=None, cache=None, data=data)
-    assert data["messages"][0]["content"] == "vpn-bot.REDACTED"
+    assert data["messages"][0]["content"] == "[REDACTED:internal-domain]"

@@ -78,15 +78,16 @@ version:
   `betterleaks_config`; the parser detects the v2 JSON envelope
   (`{"schema_version", "findings", "scan"}`) automatically.
 
-### Masking via betterleaks --redact
+### Masking is a splice, not a decision
 
-In the default `irreversible` mode the scanner passes `--redact` to betterleaks
-(100%). betterleaks replaces every occurrence of each secret in the report's
-`Match`/`Line` fields with `REDACTED` before writing JSON, and the guardrail
-uses that redacted `Match` directly as the masked text. Masking is therefore
-done by betterleaks itself and cannot miss an occurrence the way substring
-replacement can. `reversible` mode needs the original value, so the scanner is
-constructed with `redact=False` and falls back to substring replacement.
+The Python layer decides nothing about what a secret is. betterleaks reports
+`Secret` (the matched value) plus `StartColumn`/`EndColumn` (where it sits), and
+the guardrail splices `[REDACTED:<rule-id>]` in at that offset. `--redact` is
+never passed: it flattens both fields to `REDACTED`, which destroys the value
+and the position. Splicing by offset means a value appearing twice is replaced
+only where betterleaks reported it, and a line holding four secrets yields four
+placeholders instead of one whole-line `REDACTED`. `reversible` mode allocates
+`<SECRET_N>` the same way and keeps a per-request map.
 
 ### Numeric and domain-only rules
 
@@ -95,8 +96,16 @@ and dots (`12345` fires, `[IP_ADDRESS]` does not). RE2 has no lookaround, and
 `secretGroup`/character-class workarounds do not help. The only escape is to
 end the regex with a letter (`...\.[0-9]{1,3}[a-zA-Z]`). The guardrail warns
 once at startup when the detected betterleaks version is in the affected range.
-Custom rules with numeric/domain-only matches should account for this in their
-regex, or document that bare IPs will not be masked.
+The bundled config's `private-ipv4` rule ends in `\b`, which is enough because
+the surrounding text supplies the boundary; a bare IP on its own line is still
+dropped by betterleaks itself.
+
+### Regexes in the config are TOML literal strings
+
+Every regex in `config/betterleaks.toml` uses `'''...'''`. A basic string
+(`"..."`) silently eats the backslash in `\b` and `\w`, and the rule then never
+matches while `betterleaks config check` still passes. A Nix wrapper that writes
+the regex must use `''...''` for the same reason.
 
 ### Keyword matching is betterleaks' job
 
