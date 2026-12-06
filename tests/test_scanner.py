@@ -19,7 +19,6 @@ from litellm_guardrail_secret_mask.scanner import (
     ScanError,
     SecretScanner,
     join_scan_text,
-    looks_like_secret,
     resolve_betterleaks_binary,
 )
 
@@ -60,19 +59,31 @@ def test_detection_returns_finding() -> None:
         _scan("findings", f'key = "{SAMPLE_SECRET}"', MOCK_BETTERLEAKS_SECRET=SAMPLE_SECRET)
     )
     assert len(findings) == 1
-    assert findings[0].secret == SAMPLE_SECRET
+    # With --redact, Secret is flattened; the redacted Match is the masked text.
+    assert findings[0].secret == "REDACTED"
+    assert findings[0].redacted_match == 'key = "REDACTED"'
     assert findings[0].rule_id == "generic-api-key"
+
+
+def test_detection_raw_returns_original_secret() -> None:
+    """Without --redact (reversible mode), Secret keeps the original value."""
+    findings = asyncio.run(
+        _scan("findings-raw", f'key = "{SAMPLE_SECRET}"', MOCK_BETTERLEAKS_SECRET=SAMPLE_SECRET)
+    )
+    assert len(findings) == 1
+    assert findings[0].secret == SAMPLE_SECRET
+    assert findings[0].redacted_match == f'key = "{SAMPLE_SECRET}"'
 
 
 def test_clean_report_returns_empty() -> None:
     assert asyncio.run(_scan("clean", "nothing interesting here")) == ()
 
 
-def test_prefilter_skips_process() -> None:
-    """Text with no secret keyword never spawns betterleaks."""
+def test_short_text_skips_process() -> None:
+    """Text below min_secret_length never spawns betterleaks."""
     scanner = mock_scanner()
     scanner.binary = "/nonexistent/betterleaks"  # A spawn would fail; none happens.
-    assert asyncio.run(scanner.scan("the weather is nice today")) == ()
+    assert asyncio.run(scanner.scan("red")) == ()
 
 
 def test_garbage_report_is_error() -> None:
@@ -91,7 +102,7 @@ def test_v2_object_report_is_accepted() -> None:
                 "rule_id": "generic-api-key",
                 "description": "Generic API Key",
                 "location": {},
-                "match": {"value": SAMPLE_SECRET, "fingerprint": "test:finding:1"},
+                "match": {"value": SAMPLE_SECRET, "fingerprint": "test:finding:1", "line": f'key = "{SAMPLE_SECRET}"'},
             }
         ],
         "scan": {"target": "", "findings": 1},
@@ -101,6 +112,7 @@ def test_v2_object_report_is_accepted() -> None:
     assert findings[0].secret == SAMPLE_SECRET
     assert findings[0].rule_id == "generic-api-key"
     assert findings[0].fingerprint == "test:finding:1"
+    assert findings[0].redacted_match == f'key = "{SAMPLE_SECRET}"'
 
 
 def test_v2_empty_findings_is_empty() -> None:
@@ -153,7 +165,7 @@ def test_empty_secret_is_dropped() -> None:
 
 def test_short_secrets_dropped_by_min_length() -> None:
     scanner = mock_scanner(min_secret_length=8)
-    os.environ["MOCK_BETTERLEAKS_MODE"] = "findings"
+    os.environ["MOCK_BETTERLEAKS_MODE"] = "findings-raw"
     os.environ["MOCK_BETTERLEAKS_SECRET"] = "abc"
     try:
         assert asyncio.run(scanner.scan("api_key = abc")) == ()
@@ -167,8 +179,8 @@ def test_findings_sorted_longest_first() -> None:
 
     findings = Scanner.parse_report(
         [
-            {"RuleID": "a", "Secret": "abcd", "Fingerprint": "1"},
-            {"RuleID": "b", "Secret": "abcd-long-secret", "Fingerprint": "2"},
+            {"RuleID": "a", "Secret": "abcd", "Fingerprint": "1", "Match": "abcd"},
+            {"RuleID": "b", "Secret": "abcd-long-secret", "Fingerprint": "2", "Match": "abcd-long-secret"},
         ]
     )
     assert [f.secret for f in findings] == ["abcd-long-secret", "abcd"]
@@ -179,8 +191,8 @@ def test_parse_report_deduplicates() -> None:
 
     findings = Scanner.parse_report(
         [
-            {"RuleID": "a", "Secret": "abcdefgh", "Fingerprint": "1"},
-            {"RuleID": "a", "Secret": "abcdefgh", "Fingerprint": "2"},
+            {"RuleID": "a", "Secret": "abcdefgh", "Fingerprint": "1", "Match": "abcdefgh"},
+            {"RuleID": "a", "Secret": "abcdefgh", "Fingerprint": "2", "Match": "abcdefgh"},
         ]
     )
     assert len(findings) == 1
@@ -222,10 +234,25 @@ def test_join_scan_text_skips_empties() -> None:
     assert join_scan_text(["a", "", "b"]) == "a\nb"
 
 
-def test_looks_like_secret_keywords() -> None:
-    assert looks_like_secret("my token is here")
-    assert looks_like_secret("AKIA something")
-    assert not looks_like_secret("the quick brown fox")
+def test_bare_domain_reaches_betterleaks(tmp_path: Path) -> None:
+    """Keyword matching is betterleaks' job: a bare domain must reach the spawn.
+
+    The guardrail keeps no keyword prefilter, so text a custom rule targets is
+    never dropped before betterleaks sees it. With a missing binary the scan
+    raises missing_binary rather than silently returning ().
+    """
+    config = tmp_path / "custom.toml"
+    config.write_text(
+        '[[rules]]\n'
+        'id = "domain"\n'
+        'regex = \'[a-z.]+\'\n'
+        'keywords = ["ntkinstance.dpdns.org"]\n'
+    )
+    scanner = mock_scanner(config_path=str(config))
+    scanner.binary = "/nonexistent/betterleaks"
+    with pytest.raises(ScanError) as excinfo:
+        asyncio.run(scanner.scan("vpn-bot.ntkinstance.dpdns.org"))
+    assert excinfo.value.kind == "missing_binary"
 
 
 def test_resolve_binary_prefers_env(monkeypatch: pytest.MonkeyPatch) -> None:

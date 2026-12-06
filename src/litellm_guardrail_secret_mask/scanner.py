@@ -13,8 +13,13 @@ Contract verified against betterleaks 1.10.1 (nixpkgs) and 2.0.0-rc.17:
 * ``--report-format json --report-path -`` writes the report to stdout. v1.x
   emits a bare array; v2 emits an object envelope, which :meth:`parse_report`
   unwraps.
-* ``--redact`` is deliberately *not* passed: it flattens ``Secret`` and
-  ``Match`` to ``REDACTED``, and ``Secret`` is the replacement source.
+* ``--redact`` (100%) makes betterleaks replace every secret occurrence in the
+  report's ``Match``/``Line`` fields with ``REDACTED`` before writing JSON. The
+  guardrail uses that redacted ``Match`` as the masked text for irreversible
+  mode, so masking is done by betterleaks itself and cannot miss an occurrence
+  the way substring replacement can. ``Secret`` is also flattened to
+  ``REDACTED``, so reversible mode (which needs the original value) is only
+  available when the scanner was constructed with ``redact=False``.
 """
 
 from __future__ import annotations
@@ -22,7 +27,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
+import re
 import shutil
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -36,46 +43,38 @@ __all__ = [
     "ScanError",
     "SecretScanner",
     "default_betterleaks_config_path",
-    "looks_like_secret",
     "resolve_betterleaks_binary",
 ]
 
-# Cheap prefilter mirroring betterleaks' own keyword pass. A text carrying none of
-# these cannot match the bundled rules, so the process never spawns.
-_SECRET_KEYWORDS: tuple[str, ...] = (
-    "key",
-    "token",
-    "secret",
-    "password",
-    "passwd",
-    "credential",
-    "auth",
-    "bearer",
-    "private",
-    "akia",
-    "sk-",
-    "ghp_",
-    "gho_",
-    "ghu_",
-    "ghs_",
-    "github_pat_",
-    "glpat-",
-    "xoxb-",
-    "xoxp-",
-    "npm_",
-    "sgkey-",
-    "-----begin",
-    "postgres://",
-    "mysql://",
-    "mongodb",
-    "amqp://",
-    "apikey",
-    "api_key",
-    "access_key",
-    "client_secret",
-)
+logger = logging.getLogger(__name__)
 
 _ENV_BINARY_VAR = "BETTERLEAKS_BINARY"
+
+# betterleaks 1.10.x unconditionally discards findings whose match is only digits
+# and dots (e.g. bare IPv4). A match ending in a letter (e.g. ``...com``) survives.
+# The guardrail cannot change betterleaks' behaviour, so a version in the affected
+# range gets a one-time warning at startup pointing at the bundled-config caveat.
+_NUMERIC_FINDING_DROP_MAJOR = 1
+_NUMERIC_FINDING_DROP_LAST_MINOR = 10  # 1.10.x drops; 1.11+ assumed fixed
+
+
+def _version_tuple(raw: str) -> tuple[int, ...] | None:
+    """Parse a leading ``major.minor.patch`` out of a version string."""
+    match = re.search(r"(\d+)\.(\d+)\.(\d+)", raw)
+    if not match:
+        return None
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+
+
+def _drops_numeric_findings(version: str) -> bool:
+    """True when this betterleaks version discards digit/dot-only findings."""
+    parsed = _version_tuple(version)
+    if parsed is None:
+        return False
+    major, minor, _ = parsed
+    if major != _NUMERIC_FINDING_DROP_MAJOR:
+        return False
+    return minor <= _NUMERIC_FINDING_DROP_LAST_MINOR
 
 
 def _v2_secret(entry: Mapping[str, Any]) -> Any:
@@ -109,14 +108,19 @@ class ScanError(RuntimeError):
 class Finding:
     """One betterleaks detection, reduced to the fields this guardrail uses.
 
-    ``fingerprint`` is a value-free cache key. ``Match``, line/column data and
-    ``File`` are dropped: the scan target is always stdin and replacement is
+    ``fingerprint`` is a value-free cache key. ``secret`` is the captured value
+    (flattened to ``REDACTED`` when betterleaks ran with ``--redact``).
+    ``redacted_match`` is the report's ``Match`` field after betterleaks applied
+    ``--redact``; for irreversible mode it is the masked text source and is
+    empty when redaction was disabled. ``Match``/line/column data and ``File``
+    are otherwise dropped: the scan target is always stdin and replacement is
     substring-based, so positional data has no consumer.
     """
 
     rule_id: str
     secret: str
     fingerprint: str
+    redacted_match: str = ""
 
 
 def resolve_betterleaks_binary(explicit: str | None = None) -> str | None:
@@ -175,12 +179,6 @@ def resolve_scan_binary(configured: str | None) -> str | None:
     return resolve_betterleaks_binary(configured)
 
 
-def looks_like_secret(text: str) -> bool:
-    """Cheap prefilter: True when the text could plausibly contain a secret."""
-    lowered = text.lower()
-    return any(keyword in lowered for keyword in _SECRET_KEYWORDS)
-
-
 def join_scan_text(parts: Sequence[str]) -> str:
     """Concatenate per-message texts into one scan target.
 
@@ -203,6 +201,7 @@ class SecretScanner:
         min_secret_length: int = 4,
         cache: Any | None = None,
         cache_enabled: bool = True,
+        redact: bool = True,
     ) -> None:
         self.binary = binary
         self.config_path = config_path
@@ -214,6 +213,11 @@ class SecretScanner:
         # when litellm hands us no DualCache instance.
         self._negative_cache: dict[str, bool] = {}
         self._positive_cache: dict[str, tuple[Finding, ...]] = {}
+        self._numeric_drop_warned = False
+        # When False, --redact is omitted so Secret keeps the original value.
+        # Irreversible masking uses betterleaks' own redacted Match and does not
+        # need this; reversible mode does.
+        self.redact = redact
 
     async def check_binary(self) -> str:
         """Return the resolved binary path, raising :class:`ScanError` if absent.
@@ -241,7 +245,20 @@ class SecretScanner:
             ) from exc
         version = (stdout or b"").decode("utf-8", "replace").strip()
         self.binary = resolved
+        self._maybe_warn_numeric_findings(version)
         return version or "unknown"
+
+    def _maybe_warn_numeric_findings(self, version: str) -> None:
+        """Warn once when the detected betterleaks drops digit/dot-only findings."""
+        if self._numeric_drop_warned or not _drops_numeric_findings(version):
+            return
+        self._numeric_drop_warned = True
+        logger.warning(
+            "secret_mask: betterleaks %s discards findings whose match is only digits "
+            "and dots (e.g. bare IPv4); numeric/domain rules must end their regex with "
+            "a letter to survive. See README 'Numeric and domain-only rules'.",
+            version,
+        )
 
     async def scan(self, text: str) -> tuple[Finding, ...]:
         """Return findings for ``text``, empty when nothing was detected."""
@@ -249,7 +266,7 @@ class SecretScanner:
             return ()
         if len(text.encode("utf-8")) > self.max_scan_bytes:
             text = text.encode("utf-8")[: self.max_scan_bytes].decode("utf-8", "ignore")
-        if len(text) < self.min_secret_length or not looks_like_secret(text):
+        if len(text) < self.min_secret_length:
             return ()
 
         digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -295,7 +312,15 @@ class SecretScanner:
             "json",
             "--report-path",
             "-",
+            # 100% redact: betterleaks replaces every secret occurrence in
+            # Match/Line with REDACTED before writing JSON. Irreversible mode
+            # uses that redacted Match as the masked text; reversible mode
+            # needs the original Secret and is served by redact=False.
+            "--redact",
         ]
+        if not self.redact:
+            # Drop the flag (and its optional value) so Secret stays original.
+            argv = argv[:-1]
         if config is not None:
             argv.extend(["--config", str(config)])
 
@@ -378,12 +403,27 @@ class SecretScanner:
                 secret = _v2_secret(entry)
                 rule_id = entry.get("rule_id")
                 fingerprint = _v2_fingerprint(entry)
+                match = entry.get("match")
+                redacted_match = match.get("line") if isinstance(match, Mapping) else None
             else:
                 secret = entry.get("Secret")
                 rule_id = entry.get("RuleID")
                 fingerprint = entry.get("Fingerprint")
+                redacted_match = entry.get("Match")
             if not isinstance(secret, str) or not secret:
                 continue  # Empty match would replace between every character.
+            # With --redact, Secret is flattened to "REDACTED"; the original
+            # value is unrecoverable, so only the redacted Match is usable.
+            if secret == "REDACTED" and isinstance(redacted_match, str) and redacted_match:
+                findings.append(
+                    Finding(
+                        rule_id=rule_id if isinstance(rule_id, str) else "unknown",
+                        secret=secret,
+                        fingerprint=fingerprint if isinstance(fingerprint, str) else "",
+                        redacted_match=redacted_match,
+                    )
+                )
+                continue
             if is_allowed(secret, min_secret_length=min_secret_length):
                 # TOML allowlist only anchors what betterleaks captured; the Python
                 # layer also drops repeats and obvious placeholders.
@@ -399,6 +439,7 @@ class SecretScanner:
                     rule_id=rule_id if isinstance(rule_id, str) else "unknown",
                     secret=secret,
                     fingerprint=fingerprint if isinstance(fingerprint, str) else "",
+                    redacted_match=redacted_match if isinstance(redacted_match, str) else "",
                 )
             )
         # Longest first: replacing "abcd" before "abcd-long" would corrupt the

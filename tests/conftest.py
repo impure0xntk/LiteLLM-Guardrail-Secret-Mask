@@ -62,8 +62,17 @@ class FakeScanner(SecretScanner):
         return self.findings
 
 
-def make_finding(secret: str = SAMPLE_SECRET, rule_id: str = "generic-api-key") -> Finding:
-    return Finding(rule_id=rule_id, secret=secret, fingerprint=f"{rule_id}:{secret[:4]}")
+def make_finding(
+    secret: str = SAMPLE_SECRET,
+    rule_id: str = "generic-api-key",
+    redacted_match: str = "",
+) -> Finding:
+    return Finding(
+        rule_id=rule_id,
+        secret=secret,
+        fingerprint=f"{rule_id}:{secret[:4]}",
+        redacted_match=redacted_match,
+    )
 
 
 @pytest.fixture

@@ -20,11 +20,42 @@ def finding(secret: str, rule_id: str = "generic-api-key") -> Finding:
     return Finding(rule_id=rule_id, secret=secret, fingerprint="fp")
 
 
+def redacted_finding(secret: str, redacted_match: str, rule_id: str = "generic-api-key") -> Finding:
+    return Finding(rule_id=rule_id, secret=secret, fingerprint="fp", redacted_match=redacted_match)
+
+
 def test_basic_replacement() -> None:
     result = mask_text(f'OPENAI_API_KEY = "{finding("abcd1234efgh").secret}"', [finding("abcd1234efgh")])
     assert "abcd1234efgh" not in result.text
     assert "[REDACTED:generic-api-key]" in result.text
     assert result.replacements == 1
+
+
+def test_redacted_match_used_when_available() -> None:
+    """Irreversible mode uses betterleaks' redacted Match directly."""
+    text = 'key = "REDACTED"'
+    result = mask_text(text, [redacted_finding("REDACTED", 'key = "REDACTED"')])
+    assert result.text == 'key = "REDACTED"'
+    assert result.replacements == 1
+    assert result.texts == {text: 'key = "REDACTED"'}
+
+
+def test_redacted_match_falls_back_for_multiline() -> None:
+    """Multi-line input falls back to substring replacement."""
+    text = 'line1\nkey = "abcd1234efgh"'
+    f = finding("abcd1234efgh")
+    # No redacted_match -> substring path.
+    result = mask_text(text, [f])
+    assert "abcd1234efgh" not in result.text
+    assert "[REDACTED:generic-api-key]" in result.text
+
+
+def test_redacted_match_skipped_when_not_redacted() -> None:
+    """A finding without redacted_match uses substring replacement."""
+    text = 'key = "abcd1234efgh"'
+    result = mask_text(text, [finding("abcd1234efgh")])
+    assert "abcd1234efgh" not in result.text
+    assert "[REDACTED:generic-api-key]" in result.text
 
 
 def test_longest_secret_replaced_first() -> None:

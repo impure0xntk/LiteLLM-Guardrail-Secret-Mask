@@ -76,8 +76,10 @@ def main(argv: list[str]) -> int:
                 "EndLine": 1,
                 "StartColumn": 1,
                 "EndColumn": len(secret) + 1,
-                "Match": f'key = "{secret}"',
-                "Secret": secret,
+                # Mirror the real v1 report shape with --redact: Match has the
+                # secret replaced by REDACTED, and Secret is flattened too.
+                "Match": f'key = "REDACTED"',
+                "Secret": "REDACTED",
                 "File": "",
                 "Entropy": 5.0,
                 "Fingerprint": f"mock:{rule}",
@@ -85,6 +87,25 @@ def main(argv: list[str]) -> int:
         )
     elif MODE == "empty-secret":
         findings.append({"RuleID": "generic-api-key", "Secret": "", "Fingerprint": "mock:empty"})
+    elif MODE == "findings-raw":
+        # Non-redacted shape for reversible-mode tests: Secret keeps the value.
+        secret = os.environ.get("MOCK_BETTERLEAKS_SECRET", "")
+        rule = os.environ.get("MOCK_BETTERLEAKS_RULE", "generic-api-key")
+        findings.append(
+            {
+                "RuleID": rule,
+                "Description": "mock finding",
+                "StartLine": 1,
+                "EndLine": 1,
+                "StartColumn": 1,
+                "EndColumn": len(secret) + 1,
+                "Match": f'key = "{secret}"',
+                "Secret": secret,
+                "File": "",
+                "Entropy": 5.0,
+                "Fingerprint": f"mock:{rule}",
+            }
+        )
 
     json.dump(findings, sys.stdout)
     return 0

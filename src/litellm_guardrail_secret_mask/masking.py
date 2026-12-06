@@ -22,12 +22,15 @@ __all__ = [
     "MaskResult",
     "build_mask_plan",
     "mask_text",
+    "mask_text_with_plan",
     "numbered_token",
     "redaction_token",
 ]
 
 _TOKEN_PREFIX = "<SECRET_"
 _REDACTED_PREFIX = "[REDACTED:"
+# betterleaks --redact replaces the secret with this literal in Match/Line.
+_BETTERLEAKS_REDACTED = "REDACTED"
 
 
 class MaskResult:
@@ -95,6 +98,13 @@ def build_mask_plan(
         secret = finding.secret
         if not secret:
             continue  # Would insert the token between every character.
+        if secret == _BETTERLEAKS_REDACTED:
+            # Irreversible mode with --redact: the original value is gone, so
+            # the redacted_match is the masked text and no substring replacement
+            # is possible. Skip the plan entry; mask_text handles this case via
+            # _mask_from_redacted. Reversible mode never sees REDACTED because
+            # the scanner runs with redact=False.
+            continue
         if token_mode == "reversible":
             token = secret_to_token.get(secret)
             if token is None:
@@ -117,9 +127,40 @@ def build_mask_plan(
 
 
 def mask_text(text: str, findings: Iterable[Finding], *, token_mode: str = "irreversible") -> MaskResult:
-    """Replace every finding in ``text`` and report what changed."""
-    pairs = build_mask_plan(list(findings), token_mode=token_mode)
+    """Replace every finding in ``text`` and report what changed.
+
+    When every finding carries a ``redacted_match`` (betterleaks ran with
+    ``--redact``), the redacted Match is used directly as the masked text for
+    irreversible mode: betterleaks has already replaced every occurrence, so
+    this cannot miss one the way substring replacement can. Reversible mode
+    and findings without a redacted Match fall back to substring replacement.
+    """
+    findings = list(findings)
+    if token_mode == "irreversible" and findings and all(f.redacted_match for f in findings):
+        return _mask_from_redacted(text, findings)
+    pairs = build_mask_plan(findings, token_mode=token_mode)
     return mask_text_with_plan(text, pairs)
+
+
+def _mask_from_redacted(text: str, findings: Sequence[Finding]) -> MaskResult:
+    """Build masked text from betterleaks' redacted Match fields.
+
+    Each finding's ``redacted_match`` is the original Match with every secret
+    occurrence replaced by ``REDACTED``. For a single-line scan target that
+    equals the masked text. For multi-line input or multiple findings the
+    redacted Match only covers one line, so this falls back to substring
+    replacement to avoid dropping the rest of the body.
+    """
+    if len(findings) != 1:
+        return mask_text_with_plan(text, build_mask_plan(findings, token_mode="irreversible"))
+    redacted = findings[0].redacted_match
+    if redacted == text:
+        # Input is already the redacted text (e.g. re-scan of masked output).
+        return MaskResult(text, replacements=1, texts={text: redacted})
+    if "\n" in text:
+        # Multi-line: Match covers one line only, so use substring replacement.
+        return mask_text_with_plan(text, build_mask_plan(findings, token_mode="irreversible"))
+    return MaskResult(redacted, replacements=1, texts={text: redacted})
 
 
 def mask_text_with_plan(text: str, pairs: Sequence[tuple[str, str]]) -> MaskResult:

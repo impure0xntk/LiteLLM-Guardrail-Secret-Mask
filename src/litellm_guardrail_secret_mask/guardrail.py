@@ -36,7 +36,7 @@ from .config import (
     DEFAULT_MAX_STREAM_BUFFER_BYTES,
     SecretMaskGuardrailConfigModel,
 )
-from .masking import MaskResult, build_mask_plan, mask_text, mask_text_with_plan
+from .masking import MaskResult, _mask_from_redacted, build_mask_plan, mask_text, mask_text_with_plan
 from .scanner import Finding, ScanError, SecretScanner, join_scan_text, resolve_betterleaks_binary
 
 if TYPE_CHECKING:
@@ -303,6 +303,9 @@ class SecretMaskGuardrail(CustomGuardrail):
             max_scan_bytes=self.max_scan_bytes,
             min_secret_length=self.min_secret_length,
             cache_enabled=self.cache_findings,
+            # Reversible mode needs the original Secret, which --redact
+            # flattens; irreversible mode uses betterleaks' redacted Match.
+            redact=self.token_mode != "reversible",
         )
 
         kwargs.setdefault("mask_request_content", False)
@@ -552,13 +555,27 @@ class SecretMaskGuardrail(CustomGuardrail):
 
         pairs = build_mask_plan(findings, token_mode=self.token_mode, existing_tokens=existing_tokens)
 
+        # Irreversible mode with --redact: betterleaks already produced the
+        # masked text (redacted_match). Use it directly instead of substring
+        # replacement, which cannot work because Secret is flattened to
+        # REDACTED. Reversible mode and findings without redacted_match fall
+        # through to the plan-based path.
+        use_redacted = (
+            self.token_mode == "irreversible"
+            and findings
+            and all(f.redacted_match for f in findings)
+        )
+
         replacements: dict[str, str] = {}
         total = 0
         tokens: dict[str, str] = {}
         for text in texts:
             if not text:
                 continue
-            result = mask_text_with_plan(text, pairs)
+            if use_redacted:
+                result = _mask_from_redacted(text, findings)
+            else:
+                result = mask_text_with_plan(text, pairs)
             if result.replacements:
                 replacements[text] = result.text
                 total += result.replacements
