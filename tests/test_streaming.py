@@ -101,17 +101,17 @@ async def test_trailing_frame_across_chunks_is_delivered_masked() -> None:
     assert "[REDACTED:generic-api-key]" in text
 
 
-async def test_trailing_frame_verify_failure_still_blocks() -> None:
-    """Delivering the tail must not soften verify: a surviving secret blocks."""
-    from litellm.exceptions import GuardrailRaisedException
-
+async def test_trailing_frame_verify_survivor_is_remasked_and_delivered() -> None:
+    """Delivering the tail must not soften verify: a survivor is remasked."""
     guardrail = build_guardrail(
         scanner=FakeScanner((make_finding(),), verify_findings=(make_finding(),)),
         verify_after_mask=True,
     )
     data = chat_request("hello")
-    with pytest.raises(GuardrailRaisedException):
-        await _collect(guardrail, chunks(f"tail {SAMPLE_SECRET}"), data)
+    out = await _collect(guardrail, chunks(f"tail {SAMPLE_SECRET}"), data)
+    text = "".join(c.choices[0].delta.content for c in out)
+    assert SAMPLE_SECRET not in text
+    assert "[REDACTED:generic-api-key]" in text
 
 
 async def _collect(guardrail, stream, data) -> list:

@@ -98,15 +98,18 @@ class SecretMaskGuardrailConfigModel(GuardrailConfigModel):  # type: ignore[misc
         default="closed",
         description=(
             "'closed' blocks when betterleaks cannot produce a trustworthy verdict (missing binary, "
-            "timeout, malformed report, secrets surviving a mask). 'open' forwards untouched. "
-            "Closed is the default: an absent scanner is otherwise silent."
+            "timeout, malformed report). 'open' forwards untouched. "
+            "Closed is the default: an absent scanner is otherwise silent. "
+            "Secrets surviving a mask are remasked by value and forwarded instead of blocking; "
+            "only on_detection='block' or deny_rule_ids block on detection."
         ),
     )
     verify_after_mask: bool = Field(
         default=True,
         description=(
-            "Re-scan masked text and block if any secret survives. Doubles scan cost; this is the "
-            "only reliable way to catch a replacement miss, so it stays on by default."
+            "Re-scan masked text and remask any survivor by value instead of blocking. Doubles scan "
+            "cost; this is the catch for a replacement miss (for example a shifted offset), so it "
+            "stays on by default."
         ),
     )
     max_scan_bytes: int = Field(

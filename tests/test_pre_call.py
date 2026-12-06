@@ -147,17 +147,23 @@ async def test_no_messages_is_noop() -> None:
     assert scanner.calls == []
 
 
-async def test_verification_blocks_when_secret_survives() -> None:
-    from litellm.exceptions import GuardrailRaisedException
+async def test_verification_remasks_survivor_instead_of_blocking() -> None:
+    """A surviving secret is remasked by value and the request is forwarded.
 
+    Detection in mask mode means replace and forward: the verification
+    re-scan reports the exact value that slipped the splice (for example a
+    shifted offset), so it is replaced by value. Only an explicit block
+    policy raises.
+    """
     scanner = FakeScanner(
         (make_finding(),),
         verify_findings=(make_finding(secret="survivor-secret-value"),),
     )
     guardrail = build_guardrail(scanner=scanner, verify_after_mask=True)
-    data = chat_request(f"secret {SAMPLE_SECRET}")
-    with pytest.raises(GuardrailRaisedException):
-        await guardrail.async_pre_call_hook(user_api_key_dict=None, cache=None, data=data)
+    data = chat_request(f"secret {SAMPLE_SECRET} survivor-secret-value")
+    await guardrail.async_pre_call_hook(user_api_key_dict=None, cache=None, data=data)
+    assert "survivor-secret-value" not in data["messages"][0]["content"]
+    assert "[REDACTED:generic-api-key]" in data["messages"][0]["content"]
 
 
 async def test_reversible_stores_per_request_tokens() -> None:

@@ -172,14 +172,20 @@ def splice_findings(
     tokens: dict[str, str] = {}
 
     spans: list[tuple[int, int, str]] = []
+    mismatched: list[Finding] = []
     for finding in positioned:
         start, end = finding.start, finding.end
         if not finding.secret or end > len(text):
+            # No trustworthy offset, but betterleaks still reported the exact
+            # value: fall back to value replacement below rather than leaking it.
+            mismatched.append(finding)
             continue
         if text[start:end] != finding.secret:
             # The offsets do not describe this text (a truncated scan, or a
             # caller passing findings from another body). Splicing here would
-            # corrupt the text, so the finding is skipped.
+            # corrupt the text, so fall back to replacing the reported value
+            # itself: the value is what must not pass through.
+            mismatched.append(finding)
             continue
         if token_mode == "reversible":
             token = bound.get(finding.secret)
@@ -196,33 +202,40 @@ def splice_findings(
             token = redaction_token(finding.rule_id)
         spans.append((start, end, token))
 
-    if not spans:
+    if not spans and not mismatched:
         return MaskResult(text)
 
-    # Longest first, then leftmost: a finding nested inside a longer one loses,
-    # which is what "replace the longest value first" means positionally.
-    spans.sort(key=lambda span: (-(span[1] - span[0]), span[0]))
-    kept: list[tuple[int, int, str]] = []
-    for start, end, token in spans:
-        if any(start < other_end and other_start < end for other_start, other_end, _ in kept):
-            continue
-        kept.append((start, end, token))
+    if spans:
+        # Longest first, then leftmost: a finding nested inside a longer one loses,
+        # which is what "replace the longest value first" means positionally.
+        spans.sort(key=lambda span: (-(span[1] - span[0]), span[0]))
+        kept: list[tuple[int, int, str]] = []
+        for start, end, token in spans:
+            if any(start < other_end and other_start < end for other_start, other_end, _ in kept):
+                continue
+            kept.append((start, end, token))
+    else:
+        kept = []
 
-    kept.sort(key=lambda span: span[0], reverse=True)
     masked = text
     replaced = 0
-    for start, end, token in kept:
-        masked = masked[:start] + token + masked[end:]
-        replaced += 1
+    if kept:
+        kept_sorted = sorted(kept, key=lambda span: span[0], reverse=True)
+        for start, end, token in kept_sorted:
+            masked = masked[:start] + token + masked[end:]
+            replaced += 1
 
     unpositioned = tuple(f for f in findings if f.start < 0 or f.end < f.start)
-    if unpositioned:
-        # Values the report gave no position for still have to go, and after the
-        # splice the text is shorter but every remaining occurrence is still a
-        # real one, so they are replaced by value on the spliced result.
+    fallback = mismatched + list(unpositioned)
+    if fallback:
+        # Values the report gave no usable position for still have to go, and
+        # after the splice the text is shorter but every remaining occurrence
+        # is still a real one, so they are replaced by value on the spliced
+        # result. The same fallback covers positioned findings whose offsets
+        # did not slice the secret out of this text.
         known = dict(existing_tokens or {}) if token_mode == "reversible" else {}
         known.update(tokens)
-        plan = build_mask_plan(unpositioned, token_mode=token_mode, existing_tokens=known)
+        plan = build_mask_plan(fallback, token_mode=token_mode, existing_tokens=known)
         follow = mask_text_with_plan(masked, plan)
         if follow.replacements:
             masked = follow.text

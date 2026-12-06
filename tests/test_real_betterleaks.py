@@ -73,9 +73,38 @@ def test_real_masks_ipv4_after_multibyte_prefix() -> None:
 
     Regression: the v1 StartColumn/EndColumn were read as character offsets,
     so a multibyte prefix moved the splice off the secret, the finding was
-    silently dropped, and verify blocked the whole response.
+    silently dropped, and verify blocked the whole response. The hook is
+    called directly here, so a GuardrailRaisedException fails the test
+    instead of being masked by the harness.
     """
     masked = mask_via_hook("アドレスは10.0.0.1です")
+    assert "10.0.0.1" not in masked
+    assert "[REDACTED:private-ipv4]" in masked
+
+
+def test_real_streaming_masks_iblock_after_multibyte_prefix() -> None:
+    """今回の例外経路: streaming応答でも非ASCII文脈のIPv4を例外なくマスクする。"""
+    from tests.conftest import StreamChunk
+
+    async def gen():
+        yield StreamChunk("アドレスは10.0.0.1です")
+
+    guardrail = SecretMaskGuardrail(
+        guardrail_name="secret-mask-e2e",
+        event_hook=["pre_call", "post_call"],
+        default_on=True,
+        verify_after_mask=True,
+    )
+    data = {"model": "gpt-5", "messages": [{"role": "user", "content": "hi"}]}
+
+    async def collect() -> str:
+        parts = [
+            c.choices[0].delta.content
+            async for c in guardrail.async_post_call_streaming_iterator_hook(None, gen(), data)
+        ]
+        return "".join(p or "" for p in parts)
+
+    masked = asyncio.run(collect())
     assert "10.0.0.1" not in masked
     assert "[REDACTED:private-ipv4]" in masked
 

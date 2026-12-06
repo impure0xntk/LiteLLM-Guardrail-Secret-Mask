@@ -36,7 +36,7 @@ from .config import (
     DEFAULT_MAX_STREAM_BUFFER_BYTES,
     SecretMaskGuardrailConfigModel,
 )
-from .masking import MaskResult, splice_findings
+from .masking import MaskResult, build_mask_plan, mask_text_with_plan, splice_findings
 from .scanner import (
     Finding,
     ScanError,
@@ -605,36 +605,61 @@ class SecretMaskGuardrail(CustomGuardrail):
                 tokens.update(result.tokens)
 
         if self.verify_after_mask and replacements:
-            await self._verify(replacements.values(), direction=direction, request_id=request_id)
+            known_tokens = dict(existing_tokens or {})
+            known_tokens.update(tokens)
+            replacements, extra_tokens, extra_count = await self._verify_and_remask(
+                replacements,
+                direction=direction,
+                request_id=request_id,
+                existing_tokens=known_tokens,
+            )
+            tokens.update(extra_tokens)
+            total += extra_count
 
         self._record(
             findings, direction=direction, action="mask", elapsed_ms=elapsed_ms, request_id=request_id
         )
         return MaskResult("", replacements=total, tokens=tokens, texts=replacements)
 
-    async def _verify(self, texts: Any, *, direction: str, request_id: str) -> None:
-        """Re-scan masked text and fail closed if any secret survived.
-
-        Costs a second spawn. It is the only check that actually proves the
-        replacement worked, and leaking beats being slow.
-        """
-        joined = join_scan_text(list(texts))
+    async def _verify_and_remask(
+        self,
+        replacements: dict[str, str],
+        *,
+        direction: str,
+        request_id: str,
+        existing_tokens: Mapping[str, str] | None = None,
+    ) -> tuple[dict[str, str], dict[str, str], int]:
+        """Re-scan masked text; remask survivors by value instead of blocking."""
+        joined = join_scan_text(list(replacements.values()))
         try:
             remaining = await self.scanner.scan(joined)
         except ScanError as error:
             if self._on_scan_error(error, direction=direction, request_id=request_id):
                 self._block(direction, request_id)
-            return
-        if remaining:
-            logger.error(
-                "secret_mask: %s still had %d secret(s) after masking, blocking",
-                request_id,
-                len(remaining),
-            )
-            self._record(
-                remaining, direction=direction, action="mask_failed", elapsed_ms=0.0, request_id=request_id
-            )
-            self._block(direction, request_id, rule_id=remaining[0].rule_id)
+            return replacements, {}, 0
+        if not remaining:
+            return replacements, {}, 0
+        logger.warning(
+            "secret_mask: %s still had %d secret(s) after masking, remasking by value",
+            request_id,
+            len(remaining),
+        )
+        self._record(
+            remaining, direction=direction, action="mask_failed", elapsed_ms=0.0, request_id=request_id
+        )
+        # Offsets from the re-scan refer to the joined masked texts, not to
+        # each original text, so replace by exact value per text.
+        known = dict(existing_tokens or {}) if self.token_mode == "reversible" else {}
+        plan = build_mask_plan(remaining, token_mode=self.token_mode, existing_tokens=known)
+        updated: dict[str, str] = {}
+        extra_tokens: dict[str, str] = {}
+        extra_count = 0
+        for original, masked in replacements.items():
+            follow = mask_text_with_plan(masked, plan)
+            updated[original] = follow.text if follow.replacements else masked
+            extra_tokens.update(follow.tokens)
+            extra_count += follow.replacements
+        return updated, extra_tokens, extra_count
 
     # ------------------------------------------------------------------
     # Pre-call: outbound
@@ -805,8 +830,8 @@ class SecretMaskGuardrail(CustomGuardrail):
             # Trailing text without a frame terminator: mask it and deliver it
             # rather than dropping the tail of the response. The last text
             # chunk is the carrier template for the masked copy; see
-            # _chunk_with_text. A verify failure still propagates as a block,
-            # exactly as on a frame boundary.
+            # _chunk_with_text. A verify survivor is remasked by value inside
+            # _flush, exactly as on a frame boundary.
             tail = (
                 _chunk_with_text(last_text_chunk, "".join(buffer))
                 if last_text_chunk is not None
@@ -838,8 +863,8 @@ class SecretMaskGuardrail(CustomGuardrail):
         ``chunk`` is the carrier for the masked text: the chunk that ended the
         frame, or a copy of the last text chunk for an unterminated tail.
         A ``None`` carrier (no text chunk was ever seen) has nowhere to put
-        the text, so nothing is yielded; the scan and verify still ran, so a
-        failure has already blocked above.
+        the text, so nothing is yielded; the scan still ran, so an
+        unanswerable scan under fail-closed policy has already blocked above.
         """
         if not buffer:
             return []

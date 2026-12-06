@@ -61,12 +61,19 @@ def test_repeated_value_replaced_only_where_reported() -> None:
     assert result.text == "[REDACTED:generic-api-key] and abcd1234"
 
 
-def test_offsets_that_do_not_match_are_skipped() -> None:
-    """Offsets from another body must not corrupt this one."""
-    text = "nothing to see"
+def test_offsets_that_do_not_match_fall_back_to_value_replacement() -> None:
+    """A shifted offset must still mask the reported value, never leak it.
+
+    The byte-column regression in betterleaks' v1 report made the splice miss
+    the secret entirely; replacing the exact value needs no offset, so the
+    mismatched finding falls back to value replacement instead of stopping
+    the request.
+    """
+    text = "nothing to see abcd1234 here"
     result = mask_text(text, [finding("abcd1234", start=2)])
-    assert result.text == text
-    assert result.replacements == 0
+    assert "abcd1234" not in result.text
+    assert "[REDACTED:generic-api-key]" in result.text
+    assert result.replacements == 1
 
 
 def test_substring_fallback_without_offsets() -> None:

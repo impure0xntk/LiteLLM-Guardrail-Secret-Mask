@@ -25,6 +25,36 @@ async def test_masks_response_content() -> None:
     assert "[REDACTED:generic-api-key]" in response.choices[0].message.content
 
 
+async def test_mismatched_offset_finding_is_value_masked_not_raised() -> None:
+    """今回の不具合: offsetがずれたfindingでも例外にならず値でマスクして流す。
+
+    betterleaksのv1列はバイトoffsetのため、非ASCII前置で文字offsetがずれると
+    spliceが空振りする。置換を失敗扱いで例外にするのではなく、報告値そのものを
+    置換して上流に流す仕様を固定する。
+    """
+    text = f"アドレスは{SAMPLE_SECRET}です"
+    shifted = make_finding(start=0, end=len(SAMPLE_SECRET))
+    guardrail = build_guardrail(scanner=FakeScanner((shifted,)), verify_after_mask=True)
+    data = chat_request(text)
+    await guardrail.async_pre_call_hook(user_api_key_dict=None, cache=None, data=data)
+    assert SAMPLE_SECRET not in data["messages"][0]["content"]
+    assert "[REDACTED:generic-api-key]" in data["messages"][0]["content"]
+
+
+async def test_response_survivor_is_remasked_not_raised() -> None:
+    """応答側でも再スキャン残存を例外にせずマスクして返す。"""
+    scanner = FakeScanner(
+        (make_finding(),),
+        verify_findings=(make_finding(secret="survivor-secret-value"),),
+    )
+    guardrail = build_guardrail(scanner=scanner, verify_after_mask=True)
+    data = chat_request("hello")
+    response = ModelResponse([f"key {SAMPLE_SECRET} survivor-secret-value"])
+    await guardrail.async_post_call_success_hook(data=data, user_api_key_dict=None, response=response)
+    assert "survivor-secret-value" not in response.choices[0].message.content
+    assert SAMPLE_SECRET not in response.choices[0].message.content
+
+
 async def test_clean_response_untouched() -> None:
     guardrail = build_guardrail(scanner=FakeScanner(()))
     data = chat_request("hello")

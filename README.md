@@ -53,7 +53,7 @@ See [`examples/config.example.yaml`](examples/config.example.yaml) for every opt
 | `token_mode` | `irreversible` | `[REDACTED:generic-api-key]`. `reversible` emits `<SECRET_N>` and keeps a per-request map. |
 | `deny_rule_ids` | `[]` | These rules always block, even in `mask` mode. For example `private-key`. |
 | `scan_timeout_behavior` | `closed` | Missing binary, timeout or malformed report blocks rather than forwarding. |
-| `verify_after_mask` | `true` | Re-scans the masked text and blocks if anything survived. |
+| `verify_after_mask` | `true` | Re-scans the masked text and remasks any survivor by value instead of blocking. |
 | `betterleaks_config` | `null` | Path to a custom betterleaks TOML config file. |
 | `target_models` | `null` | Model names or patterns (e.g., `openrouter/*`) this guardrail applies to. |
 | `min_secret_length` | `4` | Discard findings shorter than this length (near-certain false positives). |
@@ -64,8 +64,12 @@ See [`examples/config.example.yaml`](examples/config.example.yaml) for every opt
 ### Fail closed by default
 
 A guardrail that silently stops working is worse than an outage, so anything that
-makes the verdict untrustworthy blocks the request. Set
-`scan_timeout_behavior: open` to forward instead.
+makes the verdict untrustworthy (missing binary, timeout, malformed report) blocks
+the request. Set `scan_timeout_behavior: open` to forward instead. Detection itself
+does not block in the default `mask` mode: a secret that survives the first splice
+(for example because an offset missed) is remasked by value from the verification
+re-scan and forwarded as `[REDACTED:...]`. Only an explicit `on_detection: block` or
+a rule in `deny_rule_ids` raises on detection.
 
 ### betterleaks v1 and v2
 
